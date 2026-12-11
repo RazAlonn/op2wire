@@ -1,4 +1,5 @@
 #include "byte_pipe.hpp"
+#include "pipe_win32_internal.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -50,18 +51,72 @@ constexpr GUID kComPortInterfaceGuid{
 constexpr ULONG kProbDriverFailedLoad = 39U;
 constexpr ULONG kProbUnsignedDriver = 52U;
 
-constexpr std::size_t kDirectMaxWriteChunk = 256U;
-constexpr std::size_t kSerialMaxWriteChunk = 4096U;
-constexpr DWORD kWriteTimeoutMs = 2000U;
-
-constexpr std::size_t kWinUsbReadSlots = 10U;
-constexpr std::size_t kWinUsbDefaultPacketBytes = 64U;
-constexpr std::size_t kWinUsbRingCapacity = 16384U;
+using win32_test::BulkEndpoints;
+using win32_test::kDirectMaxWriteChunk;
+using win32_test::kDriverWriteTimeoutMs;
+using win32_test::kSerialMaxWriteChunk;
+using win32_test::kWinUsbDefaultPacketBytes;
+using win32_test::kWinUsbReadSlots;
+using win32_test::kWinUsbRingCapacity;
+using win32_test::kWriteTimeoutMs;
+using win32_test::UsbInterfaceDescriptor;
+using win32_test::WinFileIoOps;
+using win32_test::WinUsbApi;
+using win32_test::WinUsbInterfaceHandle;
+using win32_test::WinUsbPipeInfo;
 
 constexpr ULONG kWinUsbPolicyAutoClearStall = 0x02U;
 constexpr ULONG kWinUsbPolicyPipeTransferTimeout = 0x03U;
 constexpr ULONG kWinUsbPolicyRawIo = 0x07U;
 constexpr std::uint32_t kUsbdPipeTypeBulk = 2U;
+
+BOOL WINAPI default_write_file(
+    HANDLE h,
+    LPCVOID buf,
+    DWORD len,
+    LPDWORD written,
+    LPOVERLAPPED ov) {
+    return ::WriteFile(h, buf, len, written, ov);
+}
+
+BOOL WINAPI default_read_file(
+    HANDLE h,
+    LPVOID buf,
+    DWORD len,
+    LPDWORD bytes_read,
+    LPOVERLAPPED ov) {
+    return ::ReadFile(h, buf, len, bytes_read, ov);
+}
+
+BOOL WINAPI default_get_overlapped_result(
+    HANDLE h,
+    LPOVERLAPPED ov,
+    LPDWORD transferred,
+    BOOL wait) {
+    return ::GetOverlappedResult(h, ov, transferred, wait);
+}
+
+DWORD WINAPI default_wait_for_multiple_objects(
+    DWORD count,
+    const HANDLE* handles,
+    BOOL wait_all,
+    DWORD timeout_ms) {
+    return ::WaitForMultipleObjects(count, handles, wait_all, timeout_ms);
+}
+
+BOOL WINAPI default_cancel_io_ex(HANDLE h, LPOVERLAPPED ov) {
+    return ::CancelIoEx(h, ov);
+}
+
+template <typename Fn>
+[[nodiscard]] bool load_winusb_proc(HMODULE mod, const char* name, Fn& out) noexcept {
+    const FARPROC proc = GetProcAddress(mod, name);
+    if (proc == nullptr) {
+        return false;
+    }
+    out = reinterpret_cast<Fn>(proc);
+    return true;
+}
 
 [[nodiscard]] HANDLE invalid_handle() noexcept {
     return reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(-1));
@@ -307,7 +362,7 @@ struct ScopedRegKey {
     return {};
 }
 
-[[nodiscard]] std::optional<std::wstring> read_dev_reg_string(
+[[nodiscard]] std::vector<std::wstring> read_dev_reg_strings(
     HDEVINFO dev_info,
     SP_DEVINFO_DATA& dev_data,
     const wchar_t* value_name) {
@@ -319,31 +374,50 @@ struct ScopedRegKey {
         DIREG_DEV,
         KEY_READ));
     if (!key.valid()) {
-        return std::nullopt;
+        return {};
     }
 
     DWORD type = 0U;
     DWORD bytes = 0U;
     if (RegQueryValueExW(key.key, value_name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
         bytes == 0U) {
-        return std::nullopt;
+        return {};
     }
     if (type != REG_SZ && type != REG_MULTI_SZ && type != REG_EXPAND_SZ) {
-        return std::nullopt;
+        return {};
     }
 
     std::vector<BYTE> buf(bytes + sizeof(wchar_t), 0U);
     if (RegQueryValueExW(key.key, value_name, nullptr, &type, buf.data(), &bytes) !=
         ERROR_SUCCESS) {
-        return std::nullopt;
+        return {};
     }
+    if (type != REG_SZ && type != REG_MULTI_SZ && type != REG_EXPAND_SZ) {
+        return {};
+    }
+
     const auto* wstr = reinterpret_cast<const wchar_t*>(buf.data());
     const std::size_t max_chars = bytes / sizeof(wchar_t);
-    const std::size_t first_len = wcsnlen(wstr, max_chars);
-    if (first_len == 0U) {
+    if (type == REG_MULTI_SZ) {
+        return win32_test::parse_reg_multi_sz(std::span<const wchar_t>(wstr, max_chars));
+    }
+
+    const std::size_t len = wcsnlen(wstr, max_chars);
+    if (len == 0U) {
+        return {};
+    }
+    return {std::wstring(wstr, len)};
+}
+
+[[nodiscard]] std::optional<std::wstring> read_dev_reg_string(
+    HDEVINFO dev_info,
+    SP_DEVINFO_DATA& dev_data,
+    const wchar_t* value_name) {
+    auto strings = read_dev_reg_strings(dev_info, dev_data, value_name);
+    if (strings.empty()) {
         return std::nullopt;
     }
-    return std::wstring(wstr, first_len);
+    return std::move(strings.front());
 }
 
 [[nodiscard]] std::optional<std::uint8_t> hex_nibble(wchar_t ch) noexcept {
@@ -618,57 +692,65 @@ struct WinCandidate {
                     continue;
                 }
 
-                auto guid_str =
-                    read_dev_reg_string(dev_info.info, dev_data, L"DeviceInterfaceGUIDs");
-                if (!guid_str.has_value()) {
-                    guid_str = read_dev_reg_string(dev_info.info, dev_data, L"DeviceInterfaceGUID");
+                std::vector<std::wstring> guid_strs =
+                    read_dev_reg_strings(dev_info.info, dev_data, L"DeviceInterfaceGUIDs");
+                if (guid_strs.empty()) {
+                    guid_strs = read_dev_reg_strings(dev_info.info, dev_data, L"DeviceInterfaceGUID");
                 }
-                if (!guid_str.has_value()) {
-                    continue;
-                }
-                const auto parsed_guid = parse_guid_string(*guid_str);
-                if (!parsed_guid.has_value()) {
+                if (guid_strs.empty()) {
                     continue;
                 }
 
-                const ScopedDevInfo custom_info(SetupDiGetClassDevsW(
-                    &(*parsed_guid),
-                    nullptr,
-                    nullptr,
-                    DIGCF_PRESENT | DIGCF_DEVICEINTERFACE));
-                if (!custom_info.valid()) {
-                    continue;
-                }
-
-                SP_DEVICE_INTERFACE_DATA iface_data{};
-                iface_data.cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
-                for (DWORD if_idx = 0U; SetupDiEnumDeviceInterfaces(
-                         custom_info.info,
-                         nullptr,
-                         &(*parsed_guid),
-                         if_idx,
-                         &iface_data) != FALSE;
-                     ++if_idx) {
-                    SP_DEVINFO_DATA matched_dev{};
-                    const auto path =
-                        query_interface_path(custom_info.info, iface_data, &matched_dev);
-                    if (!path.has_value()) {
-                        continue;
-                    }
-                    const std::string matched_inst =
-                        wide_to_utf8(query_devnode_instance_id(matched_dev.DevInst));
-                    if (to_lower_ascii(matched_inst) != to_lower_ascii(inst_id)) {
+                bool matched = false;
+                for (const std::wstring& guid_str : guid_strs) {
+                    const auto parsed_guid = parse_guid_string(guid_str);
+                    if (!parsed_guid.has_value()) {
                         continue;
                     }
 
-                    WinCandidate cand;
-                    cand.kind = WinTransportKind::WinUsb;
-                    cand.id = "winusb:" + to_lower_ascii(wide_to_utf8(*path));
-                    cand.label = "OpenPort 2.0 (WinUSB)";
-                    cand.open_path = *path;
-                    cand.health = EndpointHealth::Ready;
-                    add_candidate(std::move(cand), inst_id);
-                    break;
+                    const ScopedDevInfo custom_info(SetupDiGetClassDevsW(
+                        &(*parsed_guid),
+                        nullptr,
+                        nullptr,
+                        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE));
+                    if (!custom_info.valid()) {
+                        continue;
+                    }
+
+                    SP_DEVICE_INTERFACE_DATA iface_data{};
+                    iface_data.cbSize = sizeof(SP_DEVICE_INTERFACE_DATA);
+                    for (DWORD if_idx = 0U; SetupDiEnumDeviceInterfaces(
+                             custom_info.info,
+                             nullptr,
+                             &(*parsed_guid),
+                             if_idx,
+                             &iface_data) != FALSE;
+                         ++if_idx) {
+                        SP_DEVINFO_DATA matched_dev{};
+                        const auto path =
+                            query_interface_path(custom_info.info, iface_data, &matched_dev);
+                        if (!path.has_value()) {
+                            continue;
+                        }
+                        const std::string matched_inst =
+                            wide_to_utf8(query_devnode_instance_id(matched_dev.DevInst));
+                        if (to_lower_ascii(matched_inst) != to_lower_ascii(inst_id)) {
+                            continue;
+                        }
+
+                        WinCandidate cand;
+                        cand.kind = WinTransportKind::WinUsb;
+                        cand.id = "winusb:" + to_lower_ascii(wide_to_utf8(*path));
+                        cand.label = "OpenPort 2.0 (WinUSB)";
+                        cand.open_path = *path;
+                        cand.health = EndpointHealth::Ready;
+                        add_candidate(std::move(cand), inst_id);
+                        matched = true;
+                        break;
+                    }
+                    if (matched) {
+                        break;
+                    }
                 }
             }
         }
@@ -699,13 +781,15 @@ public:
         ScopedHandle read_event,
         ScopedHandle write_event,
         std::size_t max_write_chunk,
-        bool is_serial) noexcept
+        bool is_serial,
+        WinFileIoOps ops = win32_test::default_win_file_io_ops()) noexcept
         : handle_(std::move(file_handle)),
           cancel_event_(std::move(cancel_event)),
           read_event_(std::move(read_event)),
           write_event_(std::move(write_event)),
           max_write_chunk_(max_write_chunk),
-          is_serial_(is_serial) {}
+          is_serial_(is_serial),
+          ops_(ops) {}
 
     ~WinOverlappedFilePipe() override { close(); }
 
@@ -733,7 +817,7 @@ public:
             ov.hEvent = write_event_.handle;
 
             DWORD written = 0U;
-            const BOOL ok = WriteFile(
+            const BOOL ok = ops_.write_file(
                 io.handle(),
                 data.data() + offset,
                 static_cast<DWORD>(chunk),
@@ -743,6 +827,11 @@ public:
             if (ok == FALSE) {
                 const DWORD err = GetLastError();
                 if (err != ERROR_IO_PENDING) {
+                    if (err == ERROR_SEM_TIMEOUT) {
+                        return Status::failure(
+                            Err::Timeout,
+                            format_win32_error("OpenPort 2.0 write timed out", err));
+                    }
                     if (is_disconnect_error(err)) {
                         return Status::failure(
                             Err::Disconnected,
@@ -755,30 +844,35 @@ public:
 
                 const std::array<HANDLE, 2> waits = {cancel_event_.handle, write_event_.handle};
                 const DWORD wait_rc =
-                    WaitForMultipleObjects(2U, waits.data(), FALSE, kWriteTimeoutMs);
+                    ops_.wait_for_multiple_objects(2U, waits.data(), FALSE, kWriteTimeoutMs);
                 if (wait_rc == WAIT_OBJECT_0) {
-                    CancelIoEx(io.handle(), &ov);
+                    ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
-                    GetOverlappedResult(io.handle(), &ov, &drained, TRUE);
+                    ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE);
                     return Status::failure(Err::Disconnected, "OpenPort 2.0 write cancelled");
                 }
                 if (wait_rc == WAIT_TIMEOUT) {
-                    CancelIoEx(io.handle(), &ov);
+                    ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
-                    GetOverlappedResult(io.handle(), &ov, &drained, TRUE);
+                    ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE);
                     return Status::failure(Err::Timeout, "OpenPort 2.0 write timed out");
                 }
                 if (wait_rc != WAIT_OBJECT_0 + 1U) {
-                    CancelIoEx(io.handle(), &ov);
+                    ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
-                    GetOverlappedResult(io.handle(), &ov, &drained, TRUE);
+                    ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE);
                     return Status::failure(
                         Err::IoError,
                         format_win32_error("OpenPort 2.0 write wait failed", GetLastError()));
                 }
 
-                if (GetOverlappedResult(io.handle(), &ov, &written, FALSE) == FALSE) {
+                if (ops_.get_overlapped_result(io.handle(), &ov, &written, FALSE) == FALSE) {
                     const DWORD ov_err = GetLastError();
+                    if (ov_err == ERROR_SEM_TIMEOUT) {
+                        return Status::failure(
+                            Err::Timeout,
+                            format_win32_error("OpenPort 2.0 overlapped write timed out", ov_err));
+                    }
                     if (is_disconnect_error(ov_err) || ov_err == ERROR_OPERATION_ABORTED) {
                         return Status::failure(
                             Err::Disconnected,
@@ -791,6 +885,11 @@ public:
             }
 
             if (written == 0U) {
+                if (is_serial_) {
+                    return Status::failure(
+                        Err::Timeout,
+                        "OpenPort 2.0 serial write timed out (zero bytes transferred)");
+                }
                 return Status::failure(Err::IoError, "OpenPort 2.0 write transferred zero bytes");
             }
             offset += static_cast<std::size_t>(written);
@@ -817,13 +916,15 @@ public:
         for (;;) {
             const auto now = std::chrono::steady_clock::now();
             DWORD remaining_ms = 0U;
+            bool clamped = false;
             if (timeout_ms > 0U) {
                 if (now >= deadline) {
                     return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
                 }
                 const auto rem =
                     std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                remaining_ms = rem > 0 ? static_cast<DWORD>(rem) : 1U;
+                clamped = rem > static_cast<std::int64_t>(INFINITE - 1U);
+                remaining_ms = win32_test::clamp_win32_wait_timeout_ms(rem);
             }
 
             ResetEvent(read_event_.handle);
@@ -831,7 +932,7 @@ public:
             ov.hEvent = read_event_.handle;
 
             DWORD bytes_read = 0U;
-            const BOOL ok = ReadFile(
+            const BOOL ok = ops_.read_file(
                 io.handle(),
                 buffer.data(),
                 static_cast<DWORD>(buffer.size()),
@@ -855,39 +956,42 @@ public:
 
                 const std::array<HANDLE, 2> waits = {cancel_event_.handle, read_event_.handle};
                 const DWORD wait_rc =
-                    WaitForMultipleObjects(2U, waits.data(), FALSE, remaining_ms);
+                    ops_.wait_for_multiple_objects(2U, waits.data(), FALSE, remaining_ms);
                 if (wait_rc == WAIT_OBJECT_0) {
-                    CancelIoEx(io.handle(), &ov);
+                    ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
-                    GetOverlappedResult(io.handle(), &ov, &drained, TRUE);
+                    ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE);
                     return PipeReadResult{
                         PipeReadStatus::Disconnected,
                         0U,
                         "OpenPort 2.0 closed"};
                 }
                 if (wait_rc == WAIT_TIMEOUT) {
-                    CancelIoEx(io.handle(), &ov);
+                    ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
-                    if (GetOverlappedResult(io.handle(), &ov, &drained, TRUE) != FALSE &&
+                    if (ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE) != FALSE &&
                         drained > 0U) {
                         return PipeReadResult{
                             PipeReadStatus::Ok,
                             static_cast<std::size_t>(drained),
                             {}};
                     }
+                    if (clamped && std::chrono::steady_clock::now() < deadline) {
+                        continue;
+                    }
                     return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
                 }
                 if (wait_rc != WAIT_OBJECT_0 + 1U) {
-                    CancelIoEx(io.handle(), &ov);
+                    ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
-                    GetOverlappedResult(io.handle(), &ov, &drained, TRUE);
+                    ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE);
                     return PipeReadResult{
                         PipeReadStatus::IoError,
                         0U,
                         format_win32_error("OpenPort 2.0 read wait failed", GetLastError())};
                 }
 
-                if (GetOverlappedResult(io.handle(), &ov, &bytes_read, FALSE) == FALSE) {
+                if (ops_.get_overlapped_result(io.handle(), &ov, &bytes_read, FALSE) == FALSE) {
                     const DWORD ov_err = GetLastError();
                     if (ov_err == ERROR_OPERATION_ABORTED &&
                         closed_.load(std::memory_order_acquire)) {
@@ -930,7 +1034,7 @@ public:
             SetEvent(cancel_event_.handle);
         }
         if (handle_.valid()) {
-            CancelIoEx(handle_.handle, nullptr);
+            ops_.cancel_io_ex(handle_.handle, nullptr);
         }
         io_done_cv_.wait(lock, [this] { return active_ops_ == 0U; });
         handle_.reset();
@@ -979,6 +1083,7 @@ private:
     ScopedHandle write_event_;
     std::size_t max_write_chunk_ = kDirectMaxWriteChunk;
     bool is_serial_ = false;
+    WinFileIoOps ops_;
 };
 
 [[nodiscard]] Status open_direct_or_serial(
@@ -1034,7 +1139,7 @@ private:
         timeouts.ReadTotalTimeoutMultiplier = MAXDWORD;
         timeouts.ReadTotalTimeoutConstant = 25U;
         timeouts.WriteTotalTimeoutMultiplier = 0U;
-        timeouts.WriteTotalTimeoutConstant = kWriteTimeoutMs;
+        timeouts.WriteTotalTimeoutConstant = kDriverWriteTimeoutMs;
         if (SetCommTimeouts(file.handle, &timeouts) == FALSE) {
             return Status::failure(
                 Err::IoError,
@@ -1070,124 +1175,6 @@ private:
 // ============================================================================
 // Dynamic WinUSB Pipe (10x64B Overlapped Read Pump into 16 KB Ring Buffer)
 // ============================================================================
-
-using WinUsbInterfaceHandle = PVOID;
-
-#pragma pack(push, 1)
-struct UsbInterfaceDescriptor {
-    UCHAR bLength = 0U;
-    UCHAR bDescriptorType = 0U;
-    UCHAR bInterfaceNumber = 0U;
-    UCHAR bAlternateSetting = 0U;
-    UCHAR bNumEndpoints = 0U;
-    UCHAR bInterfaceClass = 0U;
-    UCHAR bInterfaceSubClass = 0U;
-    UCHAR bInterfaceProtocol = 0U;
-    UCHAR iInterface = 0U;
-};
-#pragma pack(pop)
-static_assert(sizeof(UsbInterfaceDescriptor) == 9U);
-
-struct WinUsbPipeInfo {
-    std::uint32_t pipe_type = 0U;
-    UCHAR pipe_id = 0U;
-    USHORT maximum_packet_size = 0U;
-    UCHAR interval = 0U;
-};
-static_assert(sizeof(WinUsbPipeInfo) == 12U);
-
-struct WinUsbApi {
-    using FnInitialize = BOOL(WINAPI*)(HANDLE, WinUsbInterfaceHandle*);
-    using FnFree = BOOL(WINAPI*)(WinUsbInterfaceHandle);
-    using FnGetAssociatedInterface = BOOL(WINAPI*)(WinUsbInterfaceHandle, UCHAR, WinUsbInterfaceHandle*);
-    using FnQueryInterfaceSettings = BOOL(WINAPI*)(WinUsbInterfaceHandle, UCHAR, UsbInterfaceDescriptor*);
-    using FnQueryPipe = BOOL(WINAPI*)(WinUsbInterfaceHandle, UCHAR, UCHAR, WinUsbPipeInfo*);
-    using FnSetPipePolicy = BOOL(WINAPI*)(WinUsbInterfaceHandle, UCHAR, ULONG, ULONG, PVOID);
-    using FnReadPipe = BOOL(WINAPI*)(WinUsbInterfaceHandle, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
-    using FnWritePipe = BOOL(WINAPI*)(WinUsbInterfaceHandle, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
-    using FnResetPipe = BOOL(WINAPI*)(WinUsbInterfaceHandle, UCHAR);
-    using FnAbortPipe = BOOL(WINAPI*)(WinUsbInterfaceHandle, UCHAR);
-    using FnGetOverlappedResult = BOOL(WINAPI*)(WinUsbInterfaceHandle, LPOVERLAPPED, LPDWORD, BOOL);
-
-    HMODULE module = nullptr;
-    FnInitialize initialize = nullptr;
-    FnFree free_iface = nullptr;
-    FnGetAssociatedInterface get_associated_interface = nullptr;
-    FnQueryInterfaceSettings query_interface_settings = nullptr;
-    FnQueryPipe query_pipe = nullptr;
-    FnSetPipePolicy set_pipe_policy = nullptr;
-    FnReadPipe read_pipe = nullptr;
-    FnWritePipe write_pipe = nullptr;
-    FnResetPipe reset_pipe = nullptr;
-    FnAbortPipe abort_pipe = nullptr;
-    FnGetOverlappedResult get_overlapped_result = nullptr;
-
-    ~WinUsbApi() { unload(); }
-
-    WinUsbApi() = default;
-    WinUsbApi(const WinUsbApi&) = delete;
-    WinUsbApi& operator=(const WinUsbApi&) = delete;
-    WinUsbApi(WinUsbApi&& other) noexcept
-        : module(std::exchange(other.module, nullptr)),
-          initialize(std::exchange(other.initialize, nullptr)),
-          free_iface(std::exchange(other.free_iface, nullptr)),
-          get_associated_interface(std::exchange(other.get_associated_interface, nullptr)),
-          query_interface_settings(std::exchange(other.query_interface_settings, nullptr)),
-          query_pipe(std::exchange(other.query_pipe, nullptr)),
-          set_pipe_policy(std::exchange(other.set_pipe_policy, nullptr)),
-          read_pipe(std::exchange(other.read_pipe, nullptr)),
-          write_pipe(std::exchange(other.write_pipe, nullptr)),
-          reset_pipe(std::exchange(other.reset_pipe, nullptr)),
-          abort_pipe(std::exchange(other.abort_pipe, nullptr)),
-          get_overlapped_result(std::exchange(other.get_overlapped_result, nullptr)) {}
-
-    WinUsbApi& operator=(WinUsbApi&&) = delete;
-
-    void unload() noexcept {
-        if (module != nullptr) {
-            FreeLibrary(module);
-            module = nullptr;
-        }
-    }
-
-    template <typename Fn>
-    [[nodiscard]] bool load_proc(const char* name, Fn& out) const noexcept {
-        const FARPROC proc = GetProcAddress(module, name);
-        if (proc == nullptr) {
-            return false;
-        }
-        out = reinterpret_cast<Fn>(proc);
-        return true;
-    }
-
-    [[nodiscard]] bool load() noexcept {
-        module = LoadLibraryW(L"winusb.dll");
-        if (module == nullptr) {
-            return false;
-        }
-        const bool ok = load_proc("WinUsb_Initialize", initialize) &&
-                        load_proc("WinUsb_Free", free_iface) &&
-                        load_proc("WinUsb_GetAssociatedInterface", get_associated_interface) &&
-                        load_proc("WinUsb_QueryInterfaceSettings", query_interface_settings) &&
-                        load_proc("WinUsb_QueryPipe", query_pipe) &&
-                        load_proc("WinUsb_SetPipePolicy", set_pipe_policy) &&
-                        load_proc("WinUsb_ReadPipe", read_pipe) &&
-                        load_proc("WinUsb_WritePipe", write_pipe) &&
-                        load_proc("WinUsb_ResetPipe", reset_pipe) &&
-                        load_proc("WinUsb_AbortPipe", abort_pipe) &&
-                        load_proc("WinUsb_GetOverlappedResult", get_overlapped_result);
-        if (!ok) {
-            unload();
-        }
-        return ok;
-    }
-};
-
-struct BulkEndpoints {
-    UCHAR bulk_in = 0U;
-    UCHAR bulk_out = 0U;
-    USHORT in_packet_size = static_cast<USHORT>(kWinUsbDefaultPacketBytes);
-};
 
 [[nodiscard]] std::optional<BulkEndpoints> find_bulk_endpoints(
     const WinUsbApi& api,
@@ -1254,6 +1241,10 @@ public:
     WinUsbPipe(WinUsbPipe&&) = delete;
     WinUsbPipe& operator=(WinUsbPipe&&) = delete;
 
+    void start_pump_only() {
+        pump_thread_ = std::thread([this] { pump_loop(); });
+    }
+
     [[nodiscard]] Status start_pump_and_init_rtc() {
         pump_thread_ = std::thread([this] { pump_loop(); });
 
@@ -1304,9 +1295,33 @@ public:
                 &written,
                 &ov);
 
-            if (ok == FALSE) {
+            if (ok != FALSE) {
+                DWORD ov_written = 0U;
+                if (api_.get_overlapped_result(data_iface_, &ov, &ov_written, TRUE) == FALSE) {
+                    const DWORD ov_err = GetLastError();
+                    if (ov_err == ERROR_SEM_TIMEOUT) {
+                        return Status::failure(
+                            Err::Timeout,
+                            format_win32_error("WinUSB write timed out", ov_err));
+                    }
+                    if (is_disconnect_error(ov_err) || ov_err == ERROR_OPERATION_ABORTED) {
+                        return Status::failure(
+                            Err::Disconnected,
+                            format_win32_error("WinUSB write failed", ov_err));
+                    }
+                    return Status::failure(
+                        Err::IoError,
+                        format_win32_error("WinUSB overlapped write failed", ov_err));
+                }
+                written = ov_written;
+            } else {
                 const DWORD err = GetLastError();
                 if (err != ERROR_IO_PENDING) {
+                    if (err == ERROR_SEM_TIMEOUT) {
+                        return Status::failure(
+                            Err::Timeout,
+                            format_win32_error("WinUSB write timed out", err));
+                    }
                     if (is_disconnect_error(err)) {
                         return Status::failure(
                             Err::Disconnected,
@@ -1344,6 +1359,11 @@ public:
                 DWORD ov_written = 0U;
                 if (api_.get_overlapped_result(data_iface_, &ov, &ov_written, FALSE) == FALSE) {
                     const DWORD ov_err = GetLastError();
+                    if (ov_err == ERROR_SEM_TIMEOUT) {
+                        return Status::failure(
+                            Err::Timeout,
+                            format_win32_error("WinUSB overlapped write timed out", ov_err));
+                    }
                     if (is_disconnect_error(ov_err) || ov_err == ERROR_OPERATION_ABORTED) {
                         return Status::failure(
                             Err::Disconnected,
@@ -1403,23 +1423,26 @@ public:
     }
 
     void close() noexcept override {
-        {
-            std::lock_guard<std::mutex> lock(close_mutex_);
-            if (closed_.exchange(true, std::memory_order_acq_rel)) {
-                return;
-            }
-            if (cancel_event_.valid()) {
-                SetEvent(cancel_event_.handle);
-            }
-            if (data_iface_ != nullptr) {
-                api_.abort_pipe(data_iface_, endpoints_.bulk_in);
-                api_.abort_pipe(data_iface_, endpoints_.bulk_out);
-            }
-            if (dev_handle_.valid()) {
-                CancelIoEx(dev_handle_.handle, nullptr);
-            }
+        std::lock_guard<std::mutex> close_lock(close_mutex_);
+        if (close_complete_) {
+            return;
         }
 
+        closed_.store(true, std::memory_order_release);
+        if (cancel_event_.valid()) {
+            SetEvent(cancel_event_.handle);
+        }
+        if (data_iface_ != nullptr) {
+            api_.abort_pipe(data_iface_, endpoints_.bulk_in);
+            api_.abort_pipe(data_iface_, endpoints_.bulk_out);
+        }
+        if (dev_handle_.valid()) {
+            CancelIoEx(dev_handle_.handle, nullptr);
+        }
+
+        {
+            std::lock_guard<std::mutex> ring_lock(ring_mutex_);
+        }
         ring_cv_.notify_all();
 
         if (pump_thread_.joinable()) {
@@ -1442,6 +1465,7 @@ public:
         data_iface_ = nullptr;
         dev_handle_.reset();
         api_.unload();
+        close_complete_ = true;
     }
 
 private:
@@ -1450,6 +1474,8 @@ private:
         OVERLAPPED ov{};
         ScopedHandle event;
         bool pending = false;
+        bool sync_ready = false;
+        std::size_t sync_bytes = 0U;
     };
 
     class WriteGuard {
@@ -1539,43 +1565,52 @@ private:
     }
 
     [[nodiscard]] bool submit_slot(ReadSlot& slot) {
-        for (;;) {
-            ResetEvent(slot.event.handle);
-            slot.ov = OVERLAPPED{};
-            slot.ov.hEvent = slot.event.handle;
+        ResetEvent(slot.event.handle);
+        slot.ov = OVERLAPPED{};
+        slot.ov.hEvent = slot.event.handle;
+        slot.pending = false;
+        slot.sync_ready = false;
+        slot.sync_bytes = 0U;
 
-            ULONG immediate = 0U;
-            const BOOL ok = api_.read_pipe(
-                data_iface_,
-                endpoints_.bulk_in,
-                slot.buf.data(),
-                static_cast<ULONG>(slot.buf.size()),
-                &immediate,
-                &slot.ov);
-            if (ok != FALSE) {
-                slot.pending = false;
-                if (immediate > 0U) {
-                    push_ring_bytes(slot.buf.data(), static_cast<std::size_t>(immediate));
+        ULONG immediate = 0U;
+        const BOOL ok = api_.read_pipe(
+            data_iface_,
+            endpoints_.bulk_in,
+            slot.buf.data(),
+            static_cast<ULONG>(slot.buf.size()),
+            &immediate,
+            &slot.ov);
+        if (ok != FALSE) {
+            DWORD transferred = 0U;
+            if (api_.get_overlapped_result(data_iface_, &slot.ov, &transferred, TRUE) == FALSE) {
+                const DWORD err = GetLastError();
+                if (!closed_.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(ring_mutex_);
+                    pump_error_ = format_win32_error("WinUSB bulk read failed", err);
                 }
-                if (closed_.load(std::memory_order_acquire)) {
-                    return false;
-                }
-                continue;
+                return false;
             }
-
-            const DWORD err = GetLastError();
-            if (err == ERROR_IO_PENDING) {
-                slot.pending = true;
-                return true;
-            }
-
             slot.pending = false;
-            {
-                std::lock_guard<std::mutex> lock(ring_mutex_);
-                pump_error_ = format_win32_error("WinUSB bulk read submit failed", err);
-            }
-            return false;
+            slot.sync_ready = true;
+            slot.sync_bytes = static_cast<std::size_t>(transferred);
+            SetEvent(slot.event.handle);
+            return true;
         }
+
+        const DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            slot.pending = true;
+            slot.sync_ready = false;
+            return true;
+        }
+
+        slot.pending = false;
+        slot.sync_ready = false;
+        if (!closed_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(ring_mutex_);
+            pump_error_ = format_win32_error("WinUSB bulk read submit failed", err);
+        }
+        return false;
     }
 
     void pump_loop() {
@@ -1598,45 +1633,34 @@ private:
 
         bool fatal = false;
         for (ReadSlot& slot : slots) {
-            if (!submit_slot(slot)) {
+            if (closed_.load(std::memory_order_acquire) || !submit_slot(slot)) {
                 fatal = true;
                 break;
             }
         }
 
-        std::array<HANDLE, 1U + kWinUsbReadSlots> waits{};
-        waits[0] = cancel_event_.handle;
-        for (std::size_t i = 0U; i < kWinUsbReadSlots; ++i) {
-            waits[1U + i] = slots[i].event.handle;
-        }
-
+        std::size_t head = 0U;
         while (!fatal && !closed_.load(std::memory_order_acquire)) {
-            const DWORD rc = WaitForMultipleObjects(
-                static_cast<DWORD>(waits.size()),
-                waits.data(),
-                FALSE,
-                INFINITE);
+            const std::array<HANDLE, 2> waits = {cancel_event_.handle, slots[head].event.handle};
+            const DWORD rc = WaitForMultipleObjects(2U, waits.data(), FALSE, INFINITE);
             if (rc == WAIT_OBJECT_0) {
                 break;
             }
-            if (rc < WAIT_OBJECT_0 + 1U ||
-                rc >= WAIT_OBJECT_0 + static_cast<DWORD>(waits.size())) {
+            if (rc != WAIT_OBJECT_0 + 1U) {
                 std::lock_guard<std::mutex> lock(ring_mutex_);
                 pump_error_ = format_win32_error("WinUSB wait failed", GetLastError());
                 break;
             }
 
-            const std::size_t start_idx = static_cast<std::size_t>(rc - (WAIT_OBJECT_0 + 1U));
-            for (std::size_t step = 0U; step < kWinUsbReadSlots; ++step) {
-                const std::size_t idx = (start_idx + step) % kWinUsbReadSlots;
-                ReadSlot& slot = slots[idx];
-                if (!slot.pending) {
-                    continue;
+            ReadSlot& slot = slots[head];
+            if (slot.sync_ready) {
+                const std::size_t bytes = slot.sync_bytes;
+                slot.sync_ready = false;
+                slot.sync_bytes = 0U;
+                if (bytes > 0U) {
+                    push_ring_bytes(slot.buf.data(), bytes);
                 }
-                if (WaitForSingleObject(slot.event.handle, 0U) != WAIT_OBJECT_0) {
-                    continue;
-                }
-
+            } else if (slot.pending) {
                 DWORD transferred = 0U;
                 const BOOL ok =
                     api_.get_overlapped_result(data_iface_, &slot.ov, &transferred, FALSE);
@@ -1658,11 +1682,13 @@ private:
                 if (transferred > 0U) {
                     push_ring_bytes(slot.buf.data(), static_cast<std::size_t>(transferred));
                 }
-                if (closed_.load(std::memory_order_acquire) || !submit_slot(slot)) {
-                    fatal = true;
-                    break;
-                }
             }
+
+            if (closed_.load(std::memory_order_acquire) || !submit_slot(slot)) {
+                fatal = true;
+                break;
+            }
+            head = (head + 1U) % kWinUsbReadSlots;
         }
 
         // Cancel and drain all pending overlapped reads before releasing slot buffers.
@@ -1678,6 +1704,8 @@ private:
                 api_.get_overlapped_result(data_iface_, &slot.ov, &drained, TRUE);
                 slot.pending = false;
             }
+            slot.sync_ready = false;
+            slot.sync_bytes = 0U;
         }
 
         {
@@ -1698,6 +1726,7 @@ private:
     ScopedHandle write_event_;
 
     std::mutex close_mutex_;
+    bool close_complete_ = false;
     std::atomic<bool> closed_{false};
 
     std::mutex write_mutex_;
@@ -1777,7 +1806,7 @@ private:
     }
 
     UCHAR enable = 1U;
-    ULONG tx_timeout = kWriteTimeoutMs;
+    ULONG tx_timeout = kDriverWriteTimeoutMs;
     api.set_pipe_policy(
         data_iface,
         endpoints->bulk_in,
@@ -1943,5 +1972,135 @@ Status platform_open_pipe(
     }
     return st;
 }
+
+namespace win32_test {
+
+void WinUsbApi::unload() noexcept {
+    if (module != nullptr) {
+        FreeLibrary(module);
+        module = nullptr;
+    }
+}
+
+bool WinUsbApi::load() noexcept {
+    module = LoadLibraryExW(L"winusb.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (module == nullptr) {
+        return false;
+    }
+    const bool ok = load_winusb_proc(module, "WinUsb_Initialize", initialize) &&
+                    load_winusb_proc(module, "WinUsb_Free", free_iface) &&
+                    load_winusb_proc(
+                        module, "WinUsb_GetAssociatedInterface", get_associated_interface) &&
+                    load_winusb_proc(
+                        module, "WinUsb_QueryInterfaceSettings", query_interface_settings) &&
+                    load_winusb_proc(module, "WinUsb_QueryPipe", query_pipe) &&
+                    load_winusb_proc(module, "WinUsb_SetPipePolicy", set_pipe_policy) &&
+                    load_winusb_proc(module, "WinUsb_ReadPipe", read_pipe) &&
+                    load_winusb_proc(module, "WinUsb_WritePipe", write_pipe) &&
+                    load_winusb_proc(module, "WinUsb_ResetPipe", reset_pipe) &&
+                    load_winusb_proc(module, "WinUsb_AbortPipe", abort_pipe) &&
+                    load_winusb_proc(module, "WinUsb_GetOverlappedResult", get_overlapped_result);
+    if (!ok) {
+        unload();
+    }
+    return ok;
+}
+
+WinFileIoOps default_win_file_io_ops() noexcept {
+    WinFileIoOps ops{};
+    ops.write_file = &default_write_file;
+    ops.read_file = &default_read_file;
+    ops.get_overlapped_result = &default_get_overlapped_result;
+    ops.wait_for_multiple_objects = &default_wait_for_multiple_objects;
+    ops.cancel_io_ex = &default_cancel_io_ex;
+    return ops;
+}
+
+std::unique_ptr<BytePipe> make_winusb_pipe(
+    WinUsbApi api,
+    HANDLE dev_handle,
+    WinUsbInterfaceHandle primary_iface,
+    WinUsbInterfaceHandle assoc_iface,
+    WinUsbInterfaceHandle data_iface,
+    BulkEndpoints endpoints,
+    bool start_pump) {
+    ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!cancel_ev.valid() || !write_ev.valid()) {
+        return nullptr;
+    }
+    auto pipe = std::make_unique<WinUsbPipe>(
+        std::move(api),
+        ScopedHandle(dev_handle),
+        primary_iface,
+        assoc_iface,
+        data_iface,
+        endpoints,
+        std::move(cancel_ev),
+        std::move(write_ev));
+    if (start_pump) {
+        pipe->start_pump_only();
+    }
+    return pipe;
+}
+
+std::unique_ptr<BytePipe> make_overlapped_file_pipe(
+    HANDLE file_handle,
+    std::size_t max_write_chunk,
+    bool is_serial,
+    WinFileIoOps ops) {
+    ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    ScopedHandle read_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!cancel_ev.valid() || !read_ev.valid() || !write_ev.valid()) {
+        return nullptr;
+    }
+    return std::make_unique<WinOverlappedFilePipe>(
+        ScopedHandle(file_handle),
+        std::move(cancel_ev),
+        std::move(read_ev),
+        std::move(write_ev),
+        max_write_chunk,
+        is_serial,
+        ops);
+}
+
+std::vector<std::wstring> parse_reg_multi_sz(std::span<const wchar_t> buf) {
+    std::vector<std::wstring> out;
+    std::size_t pos = 0U;
+    while (pos < buf.size() && buf[pos] != L'\0') {
+        const std::size_t len = wcsnlen(buf.data() + pos, buf.size() - pos);
+        if (len == 0U) {
+            break;
+        }
+        out.emplace_back(buf.data() + pos, len);
+        pos += len + 1U;
+    }
+    return out;
+}
+
+std::optional<GUID> parse_guid_string(std::wstring_view text) noexcept {
+    return openport2::detail::parse_guid_string(text);
+}
+
+std::vector<GUID> parse_reg_multi_sz_guids(std::span<const wchar_t> buf) {
+    std::vector<GUID> guids;
+    for (const std::wstring& entry : parse_reg_multi_sz(buf)) {
+        const auto parsed = openport2::detail::parse_guid_string(entry);
+        if (parsed.has_value()) {
+            guids.push_back(*parsed);
+        }
+    }
+    return guids;
+}
+
+DWORD clamp_win32_wait_timeout_ms(std::int64_t remaining_ms) noexcept {
+    return static_cast<DWORD>(std::clamp<std::int64_t>(
+        remaining_ms,
+        1,
+        static_cast<std::int64_t>(INFINITE - 1U)));
+}
+
+} // namespace win32_test
 
 } // namespace openport2::detail

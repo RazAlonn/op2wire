@@ -122,6 +122,13 @@ if(OPENPORT2_BUILD_TESTS)
     target_link_libraries(openport2_device_tests PRIVATE openport2 openport2_strict_options)
     add_test(NAME openport2_device_tests COMMAND openport2_device_tests)
 
+    if(WIN32)
+        add_executable(openport2_win32_pipe_tests tests/win32_pipe_tests.cpp)
+        target_include_directories(openport2_win32_pipe_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(openport2_win32_pipe_tests PRIVATE openport2 openport2_strict_options)
+        add_test(NAME openport2_win32_pipe_tests COMMAND openport2_win32_pipe_tests)
+    endif()
+
     if(OPENPORT2_BUILD_TOOLS)
         add_test(NAME openport2_probe_smoke COMMAND openport2_probe probe)
         add_test(
