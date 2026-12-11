@@ -135,45 +135,63 @@ struct MacCandidate {
         return results;
     }
 
-    for (;;) {
-        const ScopedIoObject service(IOIteratorNext(iter.obj));
-        if (service.obj == 0U) {
+    constexpr int kMaxIteratorRetries = 4;
+    for (int attempt = 0; attempt < kMaxIteratorRetries; ++attempt) {
+        bool invalidated = false;
+
+        for (;;) {
+            const ScopedIoObject service(IOIteratorNext(iter.obj));
+            if (service.obj == 0U) {
+                if (IOIteratorIsValid(iter.obj) == FALSE) {
+                    results.clear();
+                    IOIteratorReset(iter.obj);
+                    invalidated = true;
+                }
+                break;
+            }
+
+            const auto vid = query_usb_int_property(service.obj, "idVendor");
+            const auto pid = query_usb_int_property(service.obj, "idProduct");
+            if (!vid.has_value() || !pid.has_value()) {
+                continue;
+            }
+            if (*vid != kOpenPortVid || (*pid != kOpenPortPidMain && *pid != kOpenPortPidAlt)) {
+                continue;
+            }
+
+            const ScopedCfRef callout_prop(IORegistryEntryCreateCFProperty(
+                service.obj,
+                static_cast<CFStringRef>(callout_key.ref),
+                kCFAllocatorDefault,
+                0U));
+            const auto callout_path = cf_string_to_std(callout_prop.ref);
+            if (!callout_path.has_value() || callout_path->empty()) {
+                continue;
+            }
+
+            MacCandidate cand;
+            cand.id = "macos-serial:" + *callout_path;
+            cand.label = "OpenPort 2.0 (" + basename_of(*callout_path) + ")";
+            cand.path = *callout_path;
+
+            if (::access(cand.path.c_str(), R_OK | W_OK) != 0) {
+                const int err = errno;
+                if (err == ENOENT) {
+                    continue;
+                }
+                if (err == EACCES || err == EPERM) {
+                    cand.health = EndpointHealth::PermissionDenied;
+                    cand.guidance = "Grant read/write access to " + cand.path +
+                                    " or check macOS USB accessory permissions.";
+                }
+            }
+
+            results.push_back(std::move(cand));
+        }
+
+        if (!invalidated) {
             break;
         }
-
-        const auto vid = query_usb_int_property(service.obj, "idVendor");
-        const auto pid = query_usb_int_property(service.obj, "idProduct");
-        if (!vid.has_value() || !pid.has_value()) {
-            continue;
-        }
-        if (*vid != kOpenPortVid || (*pid != kOpenPortPidMain && *pid != kOpenPortPidAlt)) {
-            continue;
-        }
-
-        const ScopedCfRef callout_prop(IORegistryEntryCreateCFProperty(
-            service.obj,
-            static_cast<CFStringRef>(callout_key.ref),
-            kCFAllocatorDefault,
-            0U));
-        const auto callout_path = cf_string_to_std(callout_prop.ref);
-        if (!callout_path.has_value() || callout_path->empty()) {
-            continue;
-        }
-
-        MacCandidate cand;
-        cand.id = "macos-serial:" + *callout_path;
-        cand.label = "OpenPort 2.0 (" + basename_of(*callout_path) + ")";
-        cand.path = *callout_path;
-
-        if (::access(cand.path.c_str(), R_OK | W_OK) != 0) {
-            if (errno == EACCES || errno == EPERM) {
-                cand.health = EndpointHealth::PermissionDenied;
-                cand.guidance = "Grant read/write access to " + cand.path +
-                                " or check macOS USB accessory permissions.";
-            }
-        }
-
-        results.push_back(std::move(cand));
     }
 
     std::sort(

@@ -127,6 +127,32 @@ if(OPENPORT2_BUILD_TESTS)
         target_include_directories(openport2_win32_pipe_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
         target_link_libraries(openport2_win32_pipe_tests PRIVATE openport2 openport2_strict_options)
         add_test(NAME openport2_win32_pipe_tests COMMAND openport2_win32_pipe_tests)
+    elseif(UNIX)
+        add_executable(openport2_posix_serial_tests tests/posix_serial_tests.cpp)
+        target_include_directories(openport2_posix_serial_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(openport2_posix_serial_tests PRIVATE openport2 openport2_strict_options)
+        if(NOT APPLE)
+            target_link_libraries(openport2_posix_serial_tests PRIVATE util)
+        endif()
+        add_test(NAME openport2_posix_serial_tests COMMAND openport2_posix_serial_tests)
+
+        if(NOT APPLE)
+            add_executable(openport2_macos_pipe_stub_tests
+                tests/macos_pipe_stub_tests.cpp
+                src/pipe_macos.cpp
+                src/posix_serial.cpp
+            )
+            target_include_directories(openport2_macos_pipe_stub_tests PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/macos_stubs"
+            )
+            target_link_libraries(openport2_macos_pipe_stub_tests PRIVATE
+                openport2_strict_options
+                Threads::Threads
+            )
+            add_test(NAME openport2_macos_pipe_stub_tests COMMAND openport2_macos_pipe_stub_tests)
+        endif()
     endif()
 
     if(OPENPORT2_BUILD_TOOLS)
