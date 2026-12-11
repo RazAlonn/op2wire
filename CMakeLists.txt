@@ -59,7 +59,11 @@ endif()
 
 set(OPENPORT2_PLATFORM_SOURCES)
 if(WIN32)
-    list(APPEND OPENPORT2_PLATFORM_SOURCES src/pipe_win32.cpp)
+    list(APPEND OPENPORT2_PLATFORM_SOURCES
+        src/pipe_win32.cpp
+        src/pipe_win32_overlapped.cpp
+        src/pipe_win32_winusb.cpp
+    )
 elseif(APPLE)
     list(APPEND OPENPORT2_PLATFORM_SOURCES src/pipe_macos.cpp src/posix_serial.cpp)
 elseif(UNIX)
