@@ -1,0 +1,49 @@
+version: 2.1
+
+jobs:
+  macos-arm64:
+    macos:
+      xcode: "16.4.0"
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - run:
+          name: Install build tools
+          command: HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ninja llvm
+      - run:
+          name: ASan+UBSan build and unit tests
+          command: bash tools/build.sh asan
+      - run:
+          name: clang-tidy
+          command: bash tools/build.sh tidy
+      - run:
+          name: Release build and unit tests
+          command: bash tools/build.sh release
+
+  linux-x64:
+    docker:
+      - image: ubuntu:24.04
+    resource_class: medium
+    steps:
+      - run:
+          name: Install build tools
+          command: |
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates git cmake ninja-build g++ clang clang-tidy python3
+      - checkout
+      - run:
+          name: ASan+UBSan build and unit tests
+          command: bash tools/build.sh asan
+      - run:
+          name: clang-tidy
+          command: CXX=clang++ bash tools/build.sh tidy
+      - run:
+          name: Release build and unit tests
+          command: bash tools/build.sh release
+
+workflows:
+  ci:
+    jobs:
+      - macos-arm64
+      - linux-x64
