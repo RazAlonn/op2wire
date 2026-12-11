@@ -9,7 +9,7 @@ Checks: >
   cppcoreguidelines-pro-type-cstyle-cast,
   cppcoreguidelines-pro-type-member-init
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(^|[\\/])(include|src|tests)[\\/]'
+HeaderFilterRegex: '(^|[\\/])(include|src|tests|tools)[\\/]'
 FormatStyle: none
 ExtraArgs:
   - '-Wno-unused-command-line-argument'

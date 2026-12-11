@@ -43,7 +43,26 @@ function Import-Vcvars64 {
 function Find-Ninja {
     $cmd = Get-Command ninja.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
-    throw "ninja.exe not found on PATH."
+    if ($env:VSINSTALLDIR) {
+        $vsNinja = Join-Path $env:VSINSTALLDIR "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+        if (Test-Path $vsNinja) { return $vsNinja }
+    }
+    throw "ninja.exe not found on PATH or inside Visual Studio."
+}
+
+function Find-ClangTidy {
+    $cmd = Get-Command clang-tidy.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $candidates = @()
+    if ($env:VSINSTALLDIR) {
+        $candidates += Join-Path $env:VSINSTALLDIR "VC\Tools\Llvm\x64\bin\clang-tidy.exe"
+        $candidates += Join-Path $env:VSINSTALLDIR "VC\Tools\Llvm\bin\clang-tidy.exe"
+    }
+    $candidates += "${env:ProgramFiles}\LLVM\bin\clang-tidy.exe"
+    foreach ($c in $candidates) {
+        if (Test-Path $c) { return $c }
+    }
+    throw "clang-tidy.exe not found on PATH, Visual Studio LLVM, or Program Files\LLVM."
 }
 
 function Invoke-Checked {
@@ -75,10 +94,7 @@ switch ($Preset) {
     }
 
     "tidy" {
-        $clangTidy = Get-Command clang-tidy.exe -ErrorAction SilentlyContinue
-        if (-not $clangTidy) {
-            throw "clang-tidy.exe not found on PATH."
-        }
+        $clangTidy = Find-ClangTidy
         $BuildDir = Join-Path $RepoRoot "build\tidy"
         Invoke-Checked cmake @(
             "-S", $RepoRoot,
@@ -88,24 +104,23 @@ switch ($Preset) {
             "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
             "-DOPENPORT2_ENABLE_ASAN=OFF",
-            "-DOPENPORT2_BUILD_TESTS=ON"
+            "-DOPENPORT2_BUILD_TESTS=ON",
+            "-DOPENPORT2_BUILD_TOOLS=ON"
         )
 
-        $cppFiles = @()
-        foreach ($root in @("src", "tests", "tools")) {
-            $dir = Join-Path $RepoRoot $root
-            if (Test-Path $dir) {
-                $cppFiles += Get-ChildItem -Path $dir -Recurse -Filter "*.cpp" |
-                    ForEach-Object { $_.FullName }
-            }
+        $compileDb = Join-Path $BuildDir "compile_commands.json"
+        if (-not (Test-Path $compileDb)) {
+            throw "compile_commands.json not found at $compileDb"
         }
+        $entries = Get-Content -Raw $compileDb | ConvertFrom-Json
+        $cppFiles = $entries | ForEach-Object { $_.file } | Sort-Object -Unique
         if ($cppFiles.Count -eq 0) {
-            throw "No .cpp files found under src/, tests/, or tools/."
+            throw "No .cpp files found in compile_commands.json."
         }
 
         foreach ($f in $cppFiles) {
             Write-Host "clang-tidy: $f"
-            Invoke-Checked $clangTidy.Source @("-p", $BuildDir, "--extra-arg=--target=x86_64-pc-windows-msvc", $f)
+            Invoke-Checked $clangTidy @("-p", $BuildDir, "--extra-arg=--target=x86_64-pc-windows-msvc", $f)
         }
         Write-Host "=== clang-tidy PASSED ($($cppFiles.Count) files) ==="
     }

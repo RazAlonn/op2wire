@@ -394,13 +394,15 @@ void test_open_failure_cleans_up() {
     CHECK(dev == nullptr);
 }
 
-void test_probe_stub() {
+void test_platform_probe_and_open() {
     const openport2::ProbeResult res = openport2::probe();
-    CHECK(res.summary == openport2::ProbeSummary::NotFound);
-    CHECK(res.endpoints.empty());
+    if (res.endpoints.empty()) {
+        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+    }
 
     std::unique_ptr<openport2::Device> dev;
-    const openport2::Status st = openport2::Device::open(dev);
+    const openport2::Status st =
+        openport2::Device::open(dev, 500'000U, "nonexistent-openport2-endpoint");
     CHECK(st.err == openport2::Err::NotFound);
     CHECK(dev == nullptr);
 }
@@ -417,7 +419,7 @@ int main() {
     test_unplug_wakes_read_and_command();
     test_command_timeout();
     test_open_failure_cleans_up();
-    test_probe_stub();
+    test_platform_probe_and_open();
 
     if (g_failures != 0) {
         std::cerr << "openport2_device_tests: " << g_failures << " failure(s)\n";

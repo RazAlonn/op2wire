@@ -5,6 +5,7 @@ cmake_policy(SET CMP0091 NEW)
 project(openport2 VERSION 0.1.0 LANGUAGES CXX)
 
 option(OPENPORT2_BUILD_TESTS "Build openport2 unit tests" ${PROJECT_IS_TOP_LEVEL})
+option(OPENPORT2_BUILD_TOOLS "Build openport2 CLI tools" ${PROJECT_IS_TOP_LEVEL})
 option(OPENPORT2_ENABLE_ASAN "Build with AddressSanitizer" OFF)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -56,10 +57,21 @@ else()
     endif()
 endif()
 
+set(OPENPORT2_PLATFORM_SOURCES)
+if(WIN32)
+    list(APPEND OPENPORT2_PLATFORM_SOURCES src/pipe_win32.cpp)
+elseif(APPLE)
+    list(APPEND OPENPORT2_PLATFORM_SOURCES src/pipe_macos.cpp src/posix_serial.cpp)
+elseif(UNIX)
+    list(APPEND OPENPORT2_PLATFORM_SOURCES src/pipe_linux.cpp src/posix_serial.cpp)
+else()
+    message(FATAL_ERROR "Unsupported platform for openport2")
+endif()
+
 add_library(openport2 STATIC
     src/openport_wire.cpp
     src/device.cpp
-    src/platform_pipe_stub.cpp
+    ${OPENPORT2_PLATFORM_SOURCES}
 )
 add_library(openport2::openport2 ALIAS openport2)
 
@@ -75,9 +87,23 @@ target_include_directories(openport2
 
 target_link_libraries(openport2 PRIVATE openport2_strict_options)
 
-if(UNIX AND NOT APPLE)
+if(WIN32)
+    target_link_libraries(openport2 PRIVATE setupapi cfgmgr32 advapi32)
+elseif(APPLE)
+    find_library(OPENPORT2_IOKIT_FRAMEWORK IOKit REQUIRED)
+    find_library(OPENPORT2_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+    target_link_libraries(openport2 PRIVATE
+        "${OPENPORT2_IOKIT_FRAMEWORK}"
+        "${OPENPORT2_COREFOUNDATION_FRAMEWORK}"
+    )
+elseif(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(openport2 PRIVATE Threads::Threads)
+endif()
+
+if(OPENPORT2_BUILD_TOOLS)
+    add_executable(openport2_probe tools/openport2_probe.cpp)
+    target_link_libraries(openport2_probe PRIVATE openport2 openport2_strict_options)
 endif()
 
 if(OPENPORT2_BUILD_TESTS)
@@ -95,4 +121,8 @@ if(OPENPORT2_BUILD_TESTS)
     )
     target_link_libraries(openport2_device_tests PRIVATE openport2 openport2_strict_options)
     add_test(NAME openport2_device_tests COMMAND openport2_device_tests)
+
+    if(OPENPORT2_BUILD_TOOLS)
+        add_test(NAME openport2_probe_smoke COMMAND openport2_probe probe)
+    endif()
 endif()
