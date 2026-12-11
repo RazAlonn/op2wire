@@ -8,8 +8,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -23,7 +25,31 @@ constexpr std::uint32_t kDefaultCmdTimeoutMs = 1000U;
 constexpr std::uint32_t kCloseCmdTimeoutMs = 150U;
 constexpr std::uint32_t kTxReplyMarginMs = 200U;
 constexpr std::size_t kMaxRxQueueFrames = 4096U;
+constexpr std::uint32_t kMaxCan11Id = 0x7FFU;
 constexpr std::uint32_t kMaxCan29Id = 0x1FFFFFFFU;
+constexpr std::uint32_t kValidTxFlagsMask =
+    static_cast<std::uint32_t>(TxFlags::PadTo8 | TxFlags::Can29Bit);
+
+[[nodiscard]] Status validate_can_tx_args(
+    std::uint32_t can_id,
+    std::span<const std::uint8_t> data,
+    TxFlags flags) {
+    if (data.size() > 8U) {
+        return Status::failure(Err::InvalidArgument, "CAN payload cannot exceed 8 bytes");
+    }
+    if ((static_cast<std::uint32_t>(flags) & ~kValidTxFlagsMask) != 0U) {
+        return Status::failure(Err::InvalidArgument, "Invalid CAN TX flags");
+    }
+    if (!has_flag(flags, TxFlags::Can29Bit) && can_id > kMaxCan11Id) {
+        return Status::failure(
+            Err::InvalidArgument,
+            "11-bit CAN ID exceeds 0x7FF (set TxFlags::Can29Bit for 29-bit IDs)");
+    }
+    if (can_id > kMaxCan29Id) {
+        return Status::failure(Err::InvalidArgument, "CAN ID exceeds 29-bit range");
+    }
+    return Status::success();
+}
 
 constexpr std::int32_t kJ2534ErrDeviceNotConnected = 0x08;
 constexpr std::int32_t kJ2534ErrTimeout = 0x09;
@@ -82,101 +108,159 @@ struct Device::Impl {
         reader_thread_ = std::thread([this] { reader_loop(); });
     }
 
-    void mark_disconnected_locked(std::string reason) {
-        disconnected_ = true;
-        if (disconnect_detail_.empty()) {
-            disconnect_detail_ = reason.empty() ? "OpenPort 2.0 disconnected" : std::move(reason);
+    void mark_disconnected_locked(Err err, std::string_view reason) {
+        if (!disconnected_) {
+            disconnected_ = true;
+            terminal_err_ = (err == Err::IoError) ? Err::IoError : Err::Disconnected;
+            if (disconnect_detail_.empty()) {
+                if (!reason.empty()) {
+                    disconnect_detail_.assign(reason.data(), reason.size());
+                } else {
+                    disconnect_detail_ = (terminal_err_ == Err::IoError)
+                                             ? "OpenPort 2.0 I/O error"
+                                             : "OpenPort 2.0 disconnected";
+                }
+            }
+        }
+    }
+
+    void mark_disconnected_noexcept_locked(Err err, const char* reason) noexcept {
+        if (!disconnected_) {
+            disconnected_ = true;
+            terminal_err_ = (err == Err::IoError) ? Err::IoError : Err::Disconnected;
+            if (disconnect_detail_.empty()) {
+                try {
+                    if (reason != nullptr && reason[0] != '\0') {
+                        disconnect_detail_.assign(reason);
+                    }
+                } catch (...) {
+                    // Best-effort detail string; terminal_err_ and disconnected_ are already set.
+                }
+            }
         }
     }
 
     [[nodiscard]] Status disconnected_status_locked() const {
+        const Err code = closed_ ? Err::Disconnected : terminal_err_;
         const std::string msg =
-            disconnect_detail_.empty() ? "OpenPort 2.0 disconnected" : disconnect_detail_;
-        return Status::failure(Err::Disconnected, msg);
+            disconnect_detail_.empty()
+                ? (code == Err::IoError ? "OpenPort 2.0 I/O error" : "OpenPort 2.0 disconnected")
+                : disconnect_detail_;
+        return Status::failure(code, msg);
     }
 
-    void reader_loop() {
-        std::array<std::uint8_t, 512> chunk{};
-        wire::StreamDemuxer demuxer;
-        std::vector<RxFrame> frames;
-        std::vector<wire::WireReply> replies;
-        frames.reserve(32U);
-        replies.reserve(8U);
+    void reader_loop() noexcept {
+        try {
+            std::array<std::uint8_t, 512> chunk{};
+            wire::StreamDemuxer demuxer;
+            std::vector<RxFrame> frames;
+            std::vector<wire::WireReply> replies;
+            frames.reserve(32U);
+            replies.reserve(8U);
 
-        while (!stop_requested_.load(std::memory_order_acquire)) {
-            const detail::PipeReadResult res = pipe_->read_some(chunk, kReaderPollMs);
-            switch (res.status) {
-            case detail::PipeReadStatus::Timeout:
-                continue;
-
-            case detail::PipeReadStatus::Ok: {
-                if (res.bytes_read == 0U) {
+            while (!stop_requested_.load(std::memory_order_acquire)) {
+                const detail::PipeReadResult res = pipe_->read_some(chunk, kReaderPollMs);
+                switch (res.status) {
+                case detail::PipeReadStatus::Timeout:
                     continue;
-                }
-                frames.clear();
-                replies.clear();
-                demuxer.feed(
-                    std::span<const std::uint8_t>(chunk.data(), res.bytes_read),
-                    frames,
-                    replies);
 
-                if (frames.empty() && replies.empty()) {
-                    continue;
-                }
+                case detail::PipeReadStatus::Ok: {
+                    if (res.bytes_read == 0U) {
+                        continue;
+                    }
+                    frames.clear();
+                    replies.clear();
+                    demuxer.feed(
+                        std::span<const std::uint8_t>(chunk.data(), res.bytes_read),
+                        frames,
+                        replies);
 
-                bool wake_rx = false;
-                bool wake_reply = false;
-                {
-                    std::lock_guard<std::mutex> lock(state_mutex_);
-                    for (const RxFrame& frame : frames) {
-                        if (rx_queue_.size() >= kMaxRxQueueFrames) {
-                            rx_queue_.pop_front();
-                        }
-                        rx_queue_.push_back(frame);
-                        wake_rx = true;
+                    if (frames.empty() && replies.empty()) {
+                        continue;
                     }
 
-                    for (const wire::WireReply& reply : replies) {
-                        if (!pending_.active || pending_.reply.has_value()) {
-                            continue;
+                    bool wake_rx = false;
+                    bool wake_reply = false;
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        if (closed_ || disconnected_) {
+                            return;
                         }
-                        bool matches = false;
-                        if (pending_.expect_version) {
-                            matches = (reply.kind == wire::ReplyKind::Version ||
-                                       reply.kind == wire::ReplyKind::Error);
-                        } else if (reply.has_seq && reply.seq == pending_.expected_seq) {
-                            matches = true;
-                        } else if (reply.kind == wire::ReplyKind::Error && !reply.has_seq) {
-                            matches = true;
+                        if (rx_enabled_) {
+                            for (const RxFrame& frame : frames) {
+                                if (rx_queue_.size() >= kMaxRxQueueFrames) {
+                                    rx_queue_.pop_front();
+                                }
+                                rx_queue_.push_back(frame);
+                                wake_rx = true;
+                            }
                         }
 
-                        if (matches) {
-                            pending_.reply = reply;
-                            wake_reply = true;
+                        for (const wire::WireReply& reply : replies) {
+                            if (!pending_.active || pending_.reply.has_value()) {
+                                continue;
+                            }
+                            bool matches = false;
+                            if (pending_.expect_version) {
+                                matches = (reply.kind == wire::ReplyKind::Version ||
+                                           (reply.kind == wire::ReplyKind::Error && !reply.has_seq));
+                            } else if (reply.has_seq && reply.seq == pending_.expected_seq) {
+                                matches = true;
+                            }
+
+                            if (matches) {
+                                pending_.reply = reply;
+                                wake_reply = true;
+                            }
                         }
                     }
+
+                    if (wake_rx) {
+                        rx_cv_.notify_all();
+                    }
+                    if (wake_reply) {
+                        reply_cv_.notify_all();
+                    }
+                    break;
                 }
 
-                if (wake_rx) {
+                case detail::PipeReadStatus::Disconnected: {
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        mark_disconnected_locked(Err::Disconnected, res.detail);
+                    }
                     rx_cv_.notify_all();
-                }
-                if (wake_reply) {
                     reply_cv_.notify_all();
+                    return;
                 }
-                break;
-            }
 
-            case detail::PipeReadStatus::Disconnected:
-            case detail::PipeReadStatus::IoError: {
-                {
-                    std::lock_guard<std::mutex> lock(state_mutex_);
-                    mark_disconnected_locked(res.detail);
+                case detail::PipeReadStatus::IoError: {
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        mark_disconnected_locked(Err::IoError, res.detail);
+                    }
+                    rx_cv_.notify_all();
+                    reply_cv_.notify_all();
+                    return;
                 }
-                rx_cv_.notify_all();
-                reply_cv_.notify_all();
-                return;
+                }
             }
+        } catch (const std::exception& ex) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                mark_disconnected_noexcept_locked(Err::IoError, ex.what());
             }
+            rx_cv_.notify_all();
+            reply_cv_.notify_all();
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                mark_disconnected_noexcept_locked(
+                    Err::IoError,
+                    "Unexpected exception in OpenPort 2.0 reader thread");
+            }
+            rx_cv_.notify_all();
+            reply_cv_.notify_all();
         }
     }
 
@@ -198,18 +282,35 @@ struct Device::Impl {
             pending_.reply.reset();
         }
 
-        const Status wr = pipe_->write_all(cmd_bytes);
-        if (!wr.ok()) {
+        Status wr = Status::success();
+        try {
+            wr = pipe_->write_all(cmd_bytes);
+        } catch (...) {
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 pending_.active = false;
                 pending_.reply.reset();
-                if (wr.err == Err::Disconnected || wr.err == Err::IoError) {
-                    mark_disconnected_locked(wr.detail);
+            }
+            throw;
+        }
+        if (!wr.ok()) {
+            const bool terminal = (wr.err == Err::Disconnected || wr.err == Err::IoError);
+            if (terminal) {
+                stop_requested_.store(true, std::memory_order_release);
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                pending_.active = false;
+                pending_.reply.reset();
+                if (terminal) {
+                    mark_disconnected_locked(wr.err, wr.detail);
                 }
             }
             rx_cv_.notify_all();
             reply_cv_.notify_all();
+            if (terminal && pipe_ != nullptr) {
+                pipe_->close();
+            }
             return wr;
         }
 
@@ -338,6 +439,11 @@ struct Device::Impl {
             }
         }
 
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            rx_enabled_ = true;
+        }
+
         return Status::success();
     }
 
@@ -347,36 +453,45 @@ struct Device::Impl {
             return;
         }
 
-        if (send_close_cmds) {
-            bool can_send_close = false;
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                can_send_close = (!closed_ && !disconnected_);
-            }
-            if (can_send_close) {
-                std::unique_lock<std::mutex> cmd_lock(cmd_mutex_, std::try_to_lock);
+        {
+            std::unique_lock<std::mutex> cmd_lock;
+            if (send_close_cmds) {
+                cmd_lock = std::unique_lock<std::mutex>(cmd_mutex_, std::try_to_lock);
                 if (cmd_lock.owns_lock()) {
-                    wire::WireReply ignored;
-                    const std::uint16_t s1 = seq_.next();
-                    const std::vector<std::uint8_t> atc = wire::build_disconnect_can(s1);
-                    const Status st1 =
-                        transact_with_cmd_lock(atc, false, s1, kCloseCmdTimeoutMs, ignored);
-                    (void)st1;
+                    bool can_send_close = false;
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        can_send_close = (!closed_ && !disconnected_);
+                    }
+                    if (can_send_close) {
+                        try {
+                            wire::WireReply ignored;
+                            const std::uint16_t s1 = seq_.next();
+                            const std::vector<std::uint8_t> atc = wire::build_disconnect_can(s1);
+                            const Status st1 = transact_with_cmd_lock(
+                                atc, false, s1, kCloseCmdTimeoutMs, ignored);
+                            (void)st1;
 
-                    const std::uint16_t s2 = seq_.next();
-                    const std::vector<std::uint8_t> atz = wire::build_reset_device(s2);
-                    const Status st2 =
-                        transact_with_cmd_lock(atz, false, s2, kCloseCmdTimeoutMs, ignored);
-                    (void)st2;
+                            const std::uint16_t s2 = seq_.next();
+                            const std::vector<std::uint8_t> atz = wire::build_reset_device(s2);
+                            const Status st2 = transact_with_cmd_lock(
+                                atz, false, s2, kCloseCmdTimeoutMs, ignored);
+                            (void)st2;
+                        } catch (...) {
+                            // Best-effort close commands must never abort or skip teardown.
+                        }
+                    }
                 }
             }
+
+            stop_requested_.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                closed_ = true;
+                rx_queue_.clear();
+            }
         }
 
-        stop_requested_.store(true, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            closed_ = true;
-        }
         rx_cv_.notify_all();
         reply_cv_.notify_all();
 
@@ -405,8 +520,10 @@ struct Device::Impl {
     std::condition_variable reply_cv_;
     std::deque<RxFrame> rx_queue_;
     PendingCommand pending_;
+    bool rx_enabled_ = false;
     bool disconnected_ = false;
     bool closed_ = false;
+    Err terminal_err_ = Err::Disconnected;
     std::string disconnect_detail_;
 
     std::atomic<bool> stop_requested_{false};
@@ -529,11 +646,8 @@ Status Device::write_can(
     std::span<const std::uint8_t> data,
     std::uint32_t timeout_ms,
     TxFlags flags) {
-    if (data.size() > 8U) {
-        return Status::failure(Err::InvalidArgument, "CAN payload cannot exceed 8 bytes");
-    }
-    if (can_id > kMaxCan29Id) {
-        return Status::failure(Err::InvalidArgument, "CAN ID exceeds 29-bit range");
+    if (const Status valid = validate_can_tx_args(can_id, data, flags); !valid.ok()) {
+        return valid;
     }
 
     if (timeout_ms == 0U) {
@@ -547,14 +661,21 @@ Status Device::write_can(
         }
         const Status wr = impl_->pipe_->write_all(cmd);
         if (!wr.ok()) {
+            const bool terminal = (wr.err == Err::Disconnected || wr.err == Err::IoError);
+            if (terminal) {
+                impl_->stop_requested_.store(true, std::memory_order_release);
+            }
             {
                 std::lock_guard<std::mutex> lock(impl_->state_mutex_);
-                if (wr.err == Err::Disconnected || wr.err == Err::IoError) {
-                    impl_->mark_disconnected_locked(wr.detail);
+                if (terminal) {
+                    impl_->mark_disconnected_locked(wr.err, wr.detail);
                 }
             }
             impl_->rx_cv_.notify_all();
             impl_->reply_cv_.notify_all();
+            if (terminal && impl_->pipe_ != nullptr) {
+                impl_->pipe_->close();
+            }
             return wr;
         }
         return Status::success();
@@ -585,6 +706,10 @@ Status Device::read_can(
     out_count = 0U;
 
     std::unique_lock<std::mutex> lock(impl_->state_mutex_);
+    if (impl_->closed_) {
+        return impl_->disconnected_status_locked();
+    }
+
     auto drain = [&] {
         while (out_count < out.size() && !impl_->rx_queue_.empty()) {
             out[out_count] = impl_->rx_queue_.front();
@@ -597,7 +722,7 @@ Status Device::read_can(
     if (out_count > 0U) {
         return Status::success();
     }
-    if (impl_->closed_ || impl_->disconnected_) {
+    if (impl_->disconnected_) {
         return impl_->disconnected_status_locked();
     }
     if (out.empty() || timeout_ms == 0U) {
@@ -610,11 +735,14 @@ Status Device::read_can(
         return !impl_->rx_queue_.empty() || impl_->closed_ || impl_->disconnected_;
     });
 
+    if (impl_->closed_) {
+        return impl_->disconnected_status_locked();
+    }
     drain();
     if (out_count > 0U) {
         return Status::success();
     }
-    if (impl_->closed_ || impl_->disconnected_) {
+    if (impl_->disconnected_) {
         return impl_->disconnected_status_locked();
     }
     return Status::success();
@@ -647,14 +775,11 @@ Status Device::start_periodic(
     TxFlags flags,
     std::uint32_t& out_msg_id) {
     out_msg_id = 0U;
-    if (data.size() > 8U) {
-        return Status::failure(Err::InvalidArgument, "Periodic CAN payload cannot exceed 8 bytes");
+    if (const Status valid = validate_can_tx_args(can_id, data, flags); !valid.ok()) {
+        return valid;
     }
     if (interval_ms == 0U) {
         return Status::failure(Err::InvalidArgument, "Periodic interval must be greater than zero");
-    }
-    if (can_id > kMaxCan29Id) {
-        return Status::failure(Err::InvalidArgument, "CAN ID exceeds 29-bit range");
     }
 
     wire::WireReply reply;
@@ -678,12 +803,16 @@ Status Device::start_periodic(
 }
 
 void Device::stop_periodic(std::uint32_t msg_id) noexcept {
-    wire::WireReply reply;
-    const Status st = impl_->send_sequenced(
-        [msg_id](std::uint16_t seq) { return wire::build_stop_periodic(msg_id, seq); },
-        500U,
-        reply);
-    (void)st;
+    try {
+        wire::WireReply reply;
+        const Status st = impl_->send_sequenced(
+            [msg_id](std::uint16_t seq) { return wire::build_stop_periodic(msg_id, seq); },
+            500U,
+            reply);
+        (void)st;
+    } catch (...) {
+        // Best-effort noexcept helper must never abort the process.
+    }
 }
 
 Status Device::clear_periodic() {

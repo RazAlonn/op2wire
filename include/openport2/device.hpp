@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -99,7 +100,7 @@ struct RxFrame {
     bool is_tx_echo = false;
 
     [[nodiscard]] std::span<const std::uint8_t> payload() const noexcept {
-        return {data.data(), dlc};
+        return {data.data(), std::min<std::size_t>(dlc, data.size())};
     }
 
     [[nodiscard]] friend bool operator==(const RxFrame&, const RxFrame&) = default;

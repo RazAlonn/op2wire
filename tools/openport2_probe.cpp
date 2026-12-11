@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string_view>
 
@@ -50,9 +51,15 @@ namespace {
         mult = 1000U;
         text.remove_suffix(1U);
     }
+    if (text.empty()) {
+        return false;
+    }
     std::uint32_t value = 0U;
     const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (ec != std::errc{} || ptr != text.data() + text.size() || value == 0U) {
+        return false;
+    }
+    if (value > std::numeric_limits<std::uint32_t>::max() / mult) {
         return false;
     }
     out_bitrate = value * mult;
@@ -150,13 +157,13 @@ int run_listen(std::uint32_t bitrate, std::uint32_t duration_sec) {
 
 int main(int argc, char** argv) {
     const std::string_view cmd = (argc >= 2) ? std::string_view(argv[1]) : std::string_view("probe");
-    if (cmd == "probe") {
+    if (cmd == "probe" && argc <= 2) {
         return run_probe();
     }
-    if (cmd == "vbatt") {
+    if (cmd == "vbatt" && argc == 2) {
         return run_vbatt();
     }
-    if (cmd == "listen") {
+    if (cmd == "listen" && argc <= 4) {
         std::uint32_t bitrate = 500'000U;
         if (argc >= 3 && !parse_bitrate(argv[2], bitrate)) {
             std::cerr << "Invalid bitrate: " << argv[2] << '\n';

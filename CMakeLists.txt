@@ -124,5 +124,11 @@ if(OPENPORT2_BUILD_TESTS)
 
     if(OPENPORT2_BUILD_TOOLS)
         add_test(NAME openport2_probe_smoke COMMAND openport2_probe probe)
+        add_test(
+            NAME openport2_probe_cli_tests
+            COMMAND "${CMAKE_COMMAND}"
+                    "-DPROBE_EXE=$<TARGET_FILE:openport2_probe>"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/probe_cli_test.cmake"
+        )
     endif()
 endif()

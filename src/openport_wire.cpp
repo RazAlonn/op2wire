@@ -89,6 +89,28 @@ template <typename Int>
     return true;
 }
 
+[[nodiscard]] bool is_ascii_reply_tag(std::uint8_t third_byte) noexcept {
+    switch (static_cast<char>(third_byte)) {
+    case 'i':
+    case 'o':
+    case 'e':
+    case 'f':
+    case 'm':
+    case 'r':
+    case 'p':
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] bool is_ascii_reply_delim(std::uint8_t byte) noexcept {
+    return byte == static_cast<std::uint8_t>(' ') ||
+           byte == static_cast<std::uint8_t>('\t') ||
+           byte == static_cast<std::uint8_t>('\r') ||
+           byte == static_cast<std::uint8_t>('\n');
+}
+
 [[nodiscard]] std::optional<WireReply> parse_ascii_line(std::string_view line) {
     line = trim_ws(line);
     if (line.empty()) {
@@ -124,6 +146,10 @@ template <typename Int>
             if (!parse_int(seq_tok, seq)) {
                 return std::nullopt;
             }
+            std::string_view extra;
+            if (next_token(rest, extra)) {
+                return std::nullopt;
+            }
             reply.has_seq = true;
             reply.seq = seq;
         }
@@ -148,6 +174,10 @@ template <typename Int>
             if (!parse_int(seq_tok, seq)) {
                 return std::nullopt;
             }
+            std::string_view extra;
+            if (next_token(rest, extra)) {
+                return std::nullopt;
+            }
             reply.has_seq = true;
             reply.seq = seq;
         }
@@ -159,6 +189,10 @@ template <typename Int>
         std::string_view tok2;
         std::string_view tok3;
         if (!next_token(rest, tok1) || !next_token(rest, tok2) || !next_token(rest, tok3)) {
+            return std::nullopt;
+        }
+        std::string_view extra;
+        if (next_token(rest, extra)) {
             return std::nullopt;
         }
         std::uint32_t first = 0U;
@@ -396,20 +430,30 @@ void StreamDemuxer::feed(
 
         const std::uint8_t* const data = buffer_.data() + read_offset_;
 
-        // Need at least 3 bytes to distinguish binary "ar5" from ASCII replies,
-        // unless a short line already ends with '\n'.
+        // Every valid OpenPort 2.0 record starts with "ar" ("ar5" or "ar{i,o,e,f,m,r,p}").
+        if (data[0] != static_cast<std::uint8_t>('a')) {
+            const auto* next_a =
+                std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));
+            read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());
+            continue;
+        }
+
         if (avail < 3U) {
-            const auto* nl = std::find(data, data + avail, static_cast<std::uint8_t>('\n'));
-            if (nl != data + avail) {
-                read_offset_ = static_cast<std::size_t>(nl - buffer_.data()) + 1U;
+            if (avail == 2U && data[1] != static_cast<std::uint8_t>('r')) {
+                ++read_offset_;
                 continue;
             }
             break;
         }
 
-        if (data[0] == static_cast<std::uint8_t>('a') &&
-            data[1] == static_cast<std::uint8_t>('r') &&
-            data[2] == static_cast<std::uint8_t>('5')) {
+        if (data[1] != static_cast<std::uint8_t>('r')) {
+            const auto* next_a =
+                std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));
+            read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());
+            continue;
+        }
+
+        if (data[2] == static_cast<std::uint8_t>('5')) {
             if (avail < kAr5HeaderBytes) {
                 break;
             }
@@ -440,11 +484,33 @@ void StreamDemuxer::feed(
             continue;
         }
 
+        if (!is_ascii_reply_tag(data[2])) {
+            const auto* next_a =
+                std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));
+            read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());
+            continue;
+        }
+
+        if (avail < 4U) {
+            break;
+        }
+
+        if (!is_ascii_reply_delim(data[3])) {
+            const auto* next_a =
+                std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));
+            read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());
+            continue;
+        }
+
         // ASCII reply line delimited by '\n'.
-        const auto* nl = std::find(data, data + avail, static_cast<std::uint8_t>('\n'));
-        if (nl == data + avail) {
+        const std::size_t search_len = std::min(avail, kMaxAsciiLineBytes + 1U);
+        const auto* nl = std::find(data, data + search_len, static_cast<std::uint8_t>('\n'));
+        if (nl == data + search_len) {
             if (avail > kMaxAsciiLineBytes) {
-                reset();
+                const auto* next_a =
+                    std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));
+                read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());
+                continue;
             }
             break;
         }
@@ -455,10 +521,17 @@ void StreamDemuxer::feed(
         for (std::size_t i = 0U; i < line_len; ++i) {
             line_copy.push_back(static_cast<char>(data[i]));
         }
-        read_offset_ += line_len + 1U;
 
         if (std::optional<WireReply> parsed = parse_ascii_line(line_copy); parsed.has_value()) {
+            read_offset_ += line_len + 1U;
             out_replies.push_back(std::move(*parsed));
+        } else {
+            const auto* next_a = std::find(data + 1U, nl, static_cast<std::uint8_t>('a'));
+            if (next_a != nl) {
+                read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());
+            } else {
+                read_offset_ += line_len + 1U;
+            }
         }
     }
 
