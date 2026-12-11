@@ -1,4 +1,7 @@
+#include "pipe_win32_common.hpp"
 #include "pipe_win32_internal.hpp"
+
+#include <setupapi.h>
 
 #include <algorithm>
 #include <array>
@@ -1120,6 +1123,670 @@ void test_u10_parse_reg_multi_sz_all_guids() {
     CHECK(w32::parse_reg_multi_sz_guids(nul_only).empty());
 }
 
+// ============================================================================
+// Audit regression tests (Bugs #1-#13)
+// ============================================================================
+
+struct ConcurrentWinUsbWriteState {
+    std::mutex mu;
+    std::condition_variable cv;
+    int active_writes = 0;
+    int max_concurrent_writes = 0;
+    int total_writes = 0;
+    bool saw_overlap_conflict = false;
+    bool trigger_close_on_first_write = false;
+    openport2::detail::BytePipe* pipe_to_close = nullptr;
+    std::thread closer_thread;
+    HANDLE first_write_done_ev = nullptr;
+    bool close_initiated = false;
+};
+
+ConcurrentWinUsbWriteState* g_conc_winusb = nullptr;
+
+BOOL WINAPI conc_winusb_free(w32::WinUsbInterfaceHandle /*iface*/) {
+    return TRUE;
+}
+
+BOOL WINAPI conc_winusb_abort(w32::WinUsbInterfaceHandle /*iface*/, UCHAR /*pipe_id*/) {
+    return TRUE;
+}
+
+BOOL WINAPI conc_winusb_read(
+    w32::WinUsbInterfaceHandle /*iface*/,
+    UCHAR /*pipe_id*/,
+    PUCHAR /*buf*/,
+    ULONG /*len*/,
+    PULONG /*transferred*/,
+    LPOVERLAPPED /*ov*/) {
+    SetLastError(ERROR_IO_PENDING);
+    return FALSE;
+}
+
+BOOL WINAPI conc_winusb_write(
+    w32::WinUsbInterfaceHandle /*iface*/,
+    UCHAR /*pipe_id*/,
+    PUCHAR /*buf*/,
+    ULONG len,
+    PULONG transferred,
+    LPOVERLAPPED ov) {
+    if (g_conc_winusb == nullptr) {
+        return FALSE;
+    }
+    int cur = 0;
+    int seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_conc_winusb->mu);
+        cur = ++g_conc_winusb->active_writes;
+        if (cur > g_conc_winusb->max_concurrent_writes) {
+            g_conc_winusb->max_concurrent_writes = cur;
+        }
+        if (cur > 1) {
+            g_conc_winusb->saw_overlap_conflict = true;
+        }
+        seq = ++g_conc_winusb->total_writes;
+    }
+
+    if (g_conc_winusb->trigger_close_on_first_write && seq == 1 &&
+        g_conc_winusb->pipe_to_close != nullptr) {
+        g_conc_winusb->close_initiated = true;
+        g_conc_winusb->closer_thread = std::thread([p = g_conc_winusb->pipe_to_close] {
+            p->close();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        {
+            std::lock_guard<std::mutex> lock(g_conc_winusb->mu);
+            --g_conc_winusb->active_writes;
+        }
+        if (transferred != nullptr) {
+            *transferred = len;
+        }
+        return TRUE;
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    if (ov != nullptr && ov->hEvent != nullptr) {
+        SetEvent(ov->hEvent);
+    }
+    SetLastError(ERROR_IO_PENDING);
+    return FALSE;
+}
+
+BOOL WINAPI conc_winusb_get_ov(
+    w32::WinUsbInterfaceHandle /*iface*/,
+    LPOVERLAPPED /*ov*/,
+    LPDWORD transferred,
+    BOOL /*wait*/) {
+    if (g_conc_winusb != nullptr) {
+        std::lock_guard<std::mutex> lock(g_conc_winusb->mu);
+        if (g_conc_winusb->active_writes > 0) {
+            --g_conc_winusb->active_writes;
+        }
+    }
+    if (transferred != nullptr) {
+        *transferred = 256U;
+    }
+    return TRUE;
+}
+
+void test_audit_01_concurrent_overlapped_serialization() {
+    // Part A: WinUsbPipe::write_all() serializes concurrent writers cleanly.
+    {
+        ConcurrentWinUsbWriteState state;
+        g_conc_winusb = &state;
+
+        w32::WinUsbApi api;
+        api.free_iface = &conc_winusb_free;
+        api.abort_pipe = &conc_winusb_abort;
+        api.read_pipe = &conc_winusb_read;
+        api.write_pipe = &conc_winusb_write;
+        api.get_overlapped_result = &conc_winusb_get_ov;
+
+        auto pipe = w32::make_winusb_pipe(
+            std::move(api),
+            nullptr,
+            fake_iface_handle(),
+            nullptr,
+            fake_iface_handle(),
+            default_test_endpoints(),
+            false);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::array<std::uint8_t, 256> payload{};
+            openport2::Status s1;
+            openport2::Status s2;
+            std::thread t1([&] { s1 = pipe->write_all(payload); });
+            std::thread t2([&] { s2 = pipe->write_all(payload); });
+            t1.join();
+            t2.join();
+            CHECK(s1.ok());
+            CHECK(s2.ok());
+            CHECK(state.max_concurrent_writes == 1);
+            CHECK(!state.saw_overlap_conflict);
+            pipe->close();
+        }
+        g_conc_winusb = nullptr;
+    }
+
+    // Part B: WinOverlappedFilePipe serializes concurrent read_some() and write_all() on real
+    // FILE_FLAG_OVERLAPPED named pipes (no ERROR_IO_INCOMPLETE / dangling stack OVERLAPPED).
+    {
+        const std::wstring pipe_name =
+            L"\\\\.\\pipe\\openport2_audit01_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64());
+        openport2::detail::win32::ScopedHandle server(CreateNamedPipeW(
+            pipe_name.c_str(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1U,
+            4096U,
+            4096U,
+            0U,
+            nullptr));
+        CHECK(server.valid());
+        if (server.valid()) {
+            HANDLE client_raw = CreateFileW(
+                pipe_name.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                0U,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                nullptr);
+            CHECK(openport2::detail::win32::is_valid_handle(client_raw));
+            if (openport2::detail::win32::is_valid_handle(client_raw)) {
+                auto pipe = w32::make_overlapped_file_pipe(
+                    client_raw,
+                    w32::kDirectMaxWriteChunk,
+                    false,
+                    w32::default_win_file_io_ops());
+                CHECK(pipe != nullptr);
+                if (pipe) {
+                    // Concurrent reads
+                    std::array<std::uint8_t, 8> rbuf1{};
+                    std::array<std::uint8_t, 8> rbuf2{};
+                    openport2::detail::PipeReadResult r1{};
+                    openport2::detail::PipeReadResult r2{};
+                    std::thread rt1([&] { r1 = pipe->read_some(rbuf1, 2000U); });
+                    std::thread rt2([&] { r2 = pipe->read_some(rbuf2, 2000U); });
+
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    const std::array<std::uint8_t, 8> msg1{'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
+                    const std::array<std::uint8_t, 8> msg2{'1', '2', '3', '4', '5', '6', '7', '8'};
+                    DWORD written = 0U;
+                    OVERLAPPED sov1{};
+                    sov1.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    (void)WriteFile(server.handle, msg1.data(), 8U, &written, &sov1);
+                    (void)GetOverlappedResult(server.handle, &sov1, &written, TRUE);
+                    CloseHandle(sov1.hEvent);
+
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    OVERLAPPED sov2{};
+                    sov2.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    (void)WriteFile(server.handle, msg2.data(), 8U, &written, &sov2);
+                    (void)GetOverlappedResult(server.handle, &sov2, &written, TRUE);
+                    CloseHandle(sov2.hEvent);
+
+                    rt1.join();
+                    rt2.join();
+                    CHECK(r1.status == openport2::detail::PipeReadStatus::Ok);
+                    CHECK(r2.status == openport2::detail::PipeReadStatus::Ok);
+                    CHECK(r1.bytes_read + r2.bytes_read == 16U);
+
+                    // Concurrent writes
+                    const std::array<std::uint8_t, 16> wbuf1{};
+                    const std::array<std::uint8_t, 16> wbuf2{};
+                    openport2::Status w1;
+                    openport2::Status w2;
+                    std::thread wt1([&] { w1 = pipe->write_all(wbuf1); });
+                    std::thread wt2([&] { w2 = pipe->write_all(wbuf2); });
+
+                    std::array<std::uint8_t, 32> sink{};
+                    std::size_t total_rx = 0U;
+                    while (total_rx < 32U) {
+                        OVERLAPPED rov{};
+                        rov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                        DWORD got = 0U;
+                        const BOOL ok = ReadFile(
+                            server.handle,
+                            sink.data() + total_rx,
+                            static_cast<DWORD>(32U - total_rx),
+                            &got,
+                            &rov);
+                        if (ok == FALSE && GetLastError() == ERROR_IO_PENDING) {
+                            (void)GetOverlappedResult(server.handle, &rov, &got, TRUE);
+                        }
+                        CloseHandle(rov.hEvent);
+                        if (got == 0U) {
+                            break;
+                        }
+                        total_rx += static_cast<std::size_t>(got);
+                    }
+                    wt1.join();
+                    wt2.join();
+                    CHECK(w1.ok());
+                    CHECK(w2.ok());
+                    CHECK(total_rx == 32U);
+
+                    pipe->close();
+                }
+            }
+        }
+    }
+}
+
+void test_audit_02_operation_aborted_maps_to_disconnected() {
+    const auto payload = as_bytes("ati\r\n");
+
+    // 1. WinOverlappedFilePipe immediate WriteFile/ReadFile ERROR_OPERATION_ABORTED & unplug overlapped 995
+    {
+        MockFileIoState state;
+        const ScopedMockFileIo guard(state);
+
+        HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(dummy_handle != nullptr);
+        auto pipe = w32::make_overlapped_file_pipe(
+            dummy_handle,
+            w32::kSerialMaxWriteChunk,
+            true,
+            make_mock_file_io_ops());
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            state.write_ret = FALSE;
+            state.write_err = ERROR_OPERATION_ABORTED;
+            CHECK(pipe->write_all(payload).err == openport2::Err::Disconnected);
+
+            state.read_ret = FALSE;
+            state.read_err = ERROR_OPERATION_ABORTED;
+            std::array<std::uint8_t, 16> buf{};
+            CHECK(pipe->read_some(buf, 50U).status ==
+                  openport2::detail::PipeReadStatus::Disconnected);
+
+            // Overlapped ReadFile completing with ERROR_OPERATION_ABORTED while closed_ == false (unplug)
+            state.read_ret = FALSE;
+            state.read_err = ERROR_IO_PENDING;
+            state.wait_return = WAIT_OBJECT_0 + 1U;
+            state.last_read_buf = nullptr;
+            state.write_ov_ret = FALSE;
+            state.write_ov_err = ERROR_OPERATION_ABORTED;
+            auto ops = make_mock_file_io_ops();
+            ops.get_overlapped_result = [](HANDLE, LPOVERLAPPED, LPDWORD transferred, BOOL) -> BOOL {
+                if (transferred != nullptr) {
+                    *transferred = 0U;
+                }
+                SetLastError(ERROR_OPERATION_ABORTED);
+                return FALSE;
+            };
+            pipe->close();
+
+            HANDLE dummy_handle2 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            CHECK(dummy_handle2 != nullptr);
+            auto unplug_pipe = w32::make_overlapped_file_pipe(
+                dummy_handle2,
+                w32::kSerialMaxWriteChunk,
+                true,
+                ops);
+            CHECK(unplug_pipe != nullptr);
+            if (unplug_pipe) {
+                CHECK(unplug_pipe->read_some(buf, 50U).status ==
+                      openport2::detail::PipeReadStatus::Disconnected);
+                unplug_pipe->close();
+            }
+        }
+    }
+
+    // 2. WinUsbPipe immediate WritePipe ERROR_OPERATION_ABORTED -> Err::Disconnected
+    {
+        MockWinUsbState state;
+        state.next_write_action.sync_complete = false;
+        state.next_write_action.immediate_error = ERROR_OPERATION_ABORTED;
+        const ScopedMockWinUsb guard(state);
+
+        auto pipe = w32::make_winusb_pipe(
+            make_mock_winusb_api(),
+            nullptr,
+            fake_iface_handle(),
+            nullptr,
+            fake_iface_handle(),
+            default_test_endpoints(),
+            false);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            CHECK(pipe->write_all(payload).err == openport2::Err::Disconnected);
+            pipe->close();
+        }
+    }
+}
+
+void test_audit_03_winusb_pump_classifies_ioerror_vs_disconnected() {
+    // Non-disconnect ERROR_CRC (23) -> PipeReadStatus::IoError
+    {
+        MockWinUsbState state;
+        state.read_call_script[0U] =
+            MockReadAction{false, {}, true, ERROR_SUCCESS, ERROR_CRC};
+        const ScopedMockWinUsb guard(state);
+
+        auto pipe = w32::make_winusb_pipe(
+            make_mock_winusb_api(),
+            nullptr,
+            fake_iface_handle(),
+            nullptr,
+            fake_iface_handle(),
+            default_test_endpoints(),
+            true);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::array<std::uint8_t, 32> buf{};
+            const auto res = pipe->read_some(buf, 1000U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::IoError);
+            CHECK(res.detail.find("23") != std::string::npos);
+            pipe->close();
+        }
+    }
+
+    // Disconnect ERROR_DEVICE_NOT_CONNECTED (1167) -> PipeReadStatus::Disconnected
+    {
+        MockWinUsbState state;
+        state.read_call_script[0U] =
+            MockReadAction{false, {}, true, ERROR_SUCCESS, ERROR_DEVICE_NOT_CONNECTED};
+        const ScopedMockWinUsb guard(state);
+
+        auto pipe = w32::make_winusb_pipe(
+            make_mock_winusb_api(),
+            nullptr,
+            fake_iface_handle(),
+            nullptr,
+            fake_iface_handle(),
+            default_test_endpoints(),
+            true);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::array<std::uint8_t, 32> buf{};
+            const auto res = pipe->read_some(buf, 1000U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::Disconnected);
+            pipe->close();
+        }
+    }
+}
+
+void test_audit_04_winusb_read_some_after_close_discards_stale_ring() {
+    MockWinUsbState state;
+    const ScopedMockWinUsb guard(state);
+
+    auto pipe = w32::make_winusb_pipe(
+        make_mock_winusb_api(),
+        nullptr,
+        fake_iface_handle(),
+        nullptr,
+        fake_iface_handle(),
+        default_test_endpoints(),
+        true);
+    CHECK(pipe != nullptr);
+    if (!pipe) {
+        return;
+    }
+
+    CHECK(state.wait_for_read_submits(w32::kWinUsbReadSlots, 1000U));
+    CHECK(state.complete_slot(0U, "STALE_DATA"));
+    CHECK(state.wait_for_read_submits(w32::kWinUsbReadSlots + 1U, 1000U));
+
+    pipe->close();
+
+    std::array<std::uint8_t, 32> buf{};
+    const auto res = pipe->read_some(buf, 0U);
+    CHECK(res.status == openport2::detail::PipeReadStatus::Disconnected);
+    CHECK(res.bytes_read == 0U);
+}
+
+void test_audit_05_write_all_stops_chunks_after_concurrent_close() {
+    ConcurrentWinUsbWriteState state;
+    state.trigger_close_on_first_write = true;
+    g_conc_winusb = &state;
+
+    w32::WinUsbApi api;
+    api.free_iface = &conc_winusb_free;
+    api.abort_pipe = &conc_winusb_abort;
+    api.read_pipe = &conc_winusb_read;
+    api.write_pipe = &conc_winusb_write;
+    api.get_overlapped_result = &conc_winusb_get_ov;
+
+    auto pipe = w32::make_winusb_pipe(
+        std::move(api),
+        nullptr,
+        fake_iface_handle(),
+        nullptr,
+        fake_iface_handle(),
+        default_test_endpoints(),
+        false);
+    CHECK(pipe != nullptr);
+    if (pipe) {
+        state.pipe_to_close = pipe.get();
+        std::vector<std::uint8_t> payload(1024U, 0x55U); // 4 chunks of 256B
+        const auto st = pipe->write_all(payload);
+        if (state.closer_thread.joinable()) {
+            state.closer_thread.join();
+        }
+        CHECK(st.err == openport2::Err::Disconnected);
+        CHECK(state.total_writes == 1);
+    }
+    g_conc_winusb = nullptr;
+}
+
+void test_audit_06_wait_failure_preserves_get_last_error() {
+    w32::WinFileIoOps ops{};
+    ops.write_file = [](HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED) -> BOOL {
+        SetLastError(ERROR_IO_PENDING);
+        return FALSE;
+    };
+    ops.read_file = [](HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED) -> BOOL {
+        SetLastError(ERROR_IO_PENDING);
+        return FALSE;
+    };
+    ops.wait_for_multiple_objects = [](DWORD, const HANDLE*, BOOL, DWORD) -> DWORD {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    };
+    ops.cancel_io_ex = [](HANDLE, LPOVERLAPPED) -> BOOL {
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    };
+    ops.get_overlapped_result = [](HANDLE, LPOVERLAPPED, LPDWORD transferred, BOOL) -> BOOL {
+        if (transferred != nullptr) {
+            *transferred = 0U;
+        }
+        SetLastError(ERROR_OPERATION_ABORTED);
+        return FALSE;
+    };
+
+    HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(dummy_handle != nullptr);
+    auto pipe = w32::make_overlapped_file_pipe(
+        dummy_handle,
+        w32::kDirectMaxWriteChunk,
+        false,
+        ops);
+    CHECK(pipe != nullptr);
+    if (!pipe) {
+        return;
+    }
+
+    const auto payload = as_bytes("ati\r\n");
+    const auto wr = pipe->write_all(payload);
+    CHECK(wr.err == openport2::Err::IoError);
+    CHECK(wr.detail.find("Win32 error 6") != std::string::npos);
+
+    std::array<std::uint8_t, 16> buf{};
+    const auto rd = pipe->read_some(buf, 100U);
+    CHECK(rd.status == openport2::detail::PipeReadStatus::IoError);
+    CHECK(rd.detail.find("Win32 error 6") != std::string::npos);
+
+    pipe->close();
+}
+
+void test_audit_07_scoped_handle_self_reset() {
+    openport2::detail::win32::ScopedHandle h(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    CHECK(h.valid());
+    const HANDLE orig = h.handle;
+    h.reset(orig);
+    CHECK(h.valid());
+    CHECK(h.handle == orig);
+    CHECK(SetEvent(h.handle) != FALSE);
+    h.reset();
+    CHECK(!h.valid());
+}
+
+void test_audit_08_winusb_api_reload_and_unload_cleanup() {
+    const bool loaded_before = (GetModuleHandleW(L"winusb.dll") != nullptr);
+    w32::WinUsbApi api;
+    if (!api.load()) {
+        // System has no System32\winusb.dll; verify partial/failed load leaves clean null pointers.
+        CHECK(api.module == nullptr);
+        CHECK(api.initialize == nullptr);
+        return;
+    }
+    CHECK(api.load());
+    api.unload();
+    CHECK(api.module == nullptr);
+    CHECK(api.initialize == nullptr);
+    CHECK(api.free_iface == nullptr);
+    CHECK(api.get_associated_interface == nullptr);
+    CHECK(api.query_interface_settings == nullptr);
+    CHECK(api.query_pipe == nullptr);
+    CHECK(api.set_pipe_policy == nullptr);
+    CHECK(api.read_pipe == nullptr);
+    CHECK(api.write_pipe == nullptr);
+    CHECK(api.reset_pipe == nullptr);
+    CHECK(api.abort_pipe == nullptr);
+    CHECK(api.get_overlapped_result == nullptr);
+    if (!loaded_before) {
+        CHECK(GetModuleHandleW(L"winusb.dll") == nullptr);
+    }
+}
+
+void test_audit_09_read_some_clamps_buffer_size_above_maxdword() {
+    static DWORD g_observed_read_len = 0U;
+    g_observed_read_len = 0U;
+
+    w32::WinFileIoOps ops{};
+    ops.write_file = &mock_write_file;
+    ops.read_file = [](HANDLE, LPVOID, DWORD len, LPDWORD bytes_read, LPOVERLAPPED) -> BOOL {
+        g_observed_read_len = len;
+        if (bytes_read != nullptr) {
+            *bytes_read = 1U;
+        }
+        return TRUE;
+    };
+    ops.get_overlapped_result = &mock_file_get_overlapped_result;
+    ops.wait_for_multiple_objects = &mock_wait_for_multiple_objects;
+    ops.cancel_io_ex = &mock_cancel_io_ex;
+
+    HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    CHECK(dummy_handle != nullptr);
+    auto pipe = w32::make_overlapped_file_pipe(
+        dummy_handle,
+        w32::kDirectMaxWriteChunk,
+        false,
+        ops);
+    CHECK(pipe != nullptr);
+    if (!pipe) {
+        return;
+    }
+
+    std::uint8_t dummy_byte = 0U;
+    const std::size_t huge_size = static_cast<std::size_t>(std::numeric_limits<DWORD>::max()) + 1U;
+    const auto res = pipe->read_some(std::span<std::uint8_t>(&dummy_byte, huge_size), 10U);
+    CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+    CHECK(g_observed_read_len == std::numeric_limits<DWORD>::max());
+    pipe->close();
+}
+
+void test_audit_10_discovery_helpers_code48_instid_and_detail_path() {
+    // Code 39, Code 48 (CM_PROB_DRIVER_BLOCKED), Code 52 -> blocked
+    CHECK(w32::is_blocked_driver_problem(39U));
+    CHECK(w32::is_blocked_driver_problem(48U));
+    CHECK(w32::is_blocked_driver_problem(52U));
+    CHECK(!w32::is_blocked_driver_problem(0U));
+    CHECK(!w32::is_blocked_driver_problem(10U));
+    CHECK(!w32::is_blocked_driver_problem(28U));
+
+    // Empty instance IDs must never match
+    CHECK(!w32::devnode_instance_ids_match("", ""));
+    CHECK(!w32::devnode_instance_ids_match("", "USB\\VID_0403&PID_CC4D\\01"));
+    CHECK(!w32::devnode_instance_ids_match("USB\\VID_0403&PID_CC4D\\01", ""));
+    CHECK(w32::devnode_instance_ids_match("USB\\VID_0403&PID_CC4D\\01", "usb\\vid_0403&pid_cc4d\\01"));
+    CHECK(!w32::devnode_instance_ids_match("USB\\VID_0403&PID_CC4D\\01", "USB\\VID_0403&PID_CC4D\\02"));
+
+    // Undersized detail buffers must be rejected cleanly
+    const std::vector<std::uint8_t> small_buf(sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) - 1U, 0U);
+    CHECK(!w32::extract_interface_detail_path({}).has_value());
+    CHECK(!w32::extract_interface_detail_path(small_buf).has_value());
+
+    // Valid NUL-terminated detail buffer
+    constexpr std::size_t kPathOff = offsetof(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+    const std::wstring sample = L"\\\\?\\usb#vid_0403&pid_cc4d";
+    std::vector<std::uint8_t> valid_buf(kPathOff + (sample.size() + 1U) * sizeof(wchar_t), 0U);
+    std::memcpy(valid_buf.data() + kPathOff, sample.data(), sample.size() * sizeof(wchar_t));
+    const auto extracted = w32::extract_interface_detail_path(valid_buf);
+    CHECK(extracted.has_value() && *extracted == sample);
+
+    // Unterminated detail buffer must not over-read
+    std::vector<std::uint8_t> unterminated_buf(kPathOff + sample.size() * sizeof(wchar_t), 0U);
+    std::memcpy(unterminated_buf.data() + kPathOff, sample.data(), sample.size() * sizeof(wchar_t));
+    const auto extracted_unterm = w32::extract_interface_detail_path(unterminated_buf);
+    CHECK(extracted_unterm.has_value() && *extracted_unterm == sample);
+
+    // Empty DevicePath string is rejected
+    const std::vector<std::uint8_t> empty_path_buf(sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W), 0U);
+    CHECK(!w32::extract_interface_detail_path(empty_path_buf).has_value());
+}
+
+void test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup() {
+    // 1. Pump dies immediately with ERROR_GEN_FAILURE (disconnect) while RTC write succeeds
+    {
+        MockWinUsbState state;
+        state.next_write_action.sync_complete = true;
+        state.next_write_action.use_requested_len_for_ov = true;
+        state.read_call_script[0U] =
+            MockReadAction{false, {}, true, ERROR_SUCCESS, ERROR_GEN_FAILURE};
+        const ScopedMockWinUsb guard(state);
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st = w32::make_winusb_pipe_and_init_rtc(
+            make_mock_winusb_api(),
+            nullptr,
+            fake_iface_handle(),
+            nullptr,
+            fake_iface_handle(),
+            default_test_endpoints(),
+            pipe);
+        CHECK(!st.ok());
+        CHECK(st.err == openport2::Err::Disconnected);
+        CHECK(pipe == nullptr);
+    }
+
+    // 2. Pump dies immediately with ERROR_CRC (IoError) while RTC write succeeds
+    {
+        MockWinUsbState state;
+        state.next_write_action.sync_complete = true;
+        state.next_write_action.use_requested_len_for_ov = true;
+        state.read_call_script[0U] =
+            MockReadAction{false, {}, true, ERROR_SUCCESS, ERROR_CRC};
+        const ScopedMockWinUsb guard(state);
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st = w32::make_winusb_pipe_and_init_rtc(
+            make_mock_winusb_api(),
+            nullptr,
+            fake_iface_handle(),
+            nullptr,
+            fake_iface_handle(),
+            default_test_endpoints(),
+            pipe);
+        CHECK(!st.ok());
+        CHECK(st.err == openport2::Err::IoError);
+        CHECK(pipe == nullptr);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1136,6 +1803,17 @@ int main(int argc, char** argv) {
     test_u05_win32_read_timeout_avoids_infinite();
     test_u09_winusb_concurrent_close_blocks_until_teardown_complete();
     test_u10_parse_reg_multi_sz_all_guids();
+    test_audit_01_concurrent_overlapped_serialization();
+    test_audit_02_operation_aborted_maps_to_disconnected();
+    test_audit_03_winusb_pump_classifies_ioerror_vs_disconnected();
+    test_audit_04_winusb_read_some_after_close_discards_stale_ring();
+    test_audit_05_write_all_stops_chunks_after_concurrent_close();
+    test_audit_06_wait_failure_preserves_get_last_error();
+    test_audit_07_scoped_handle_self_reset();
+    test_audit_08_winusb_api_reload_and_unload_cleanup();
+    test_audit_09_read_some_clamps_buffer_size_above_maxdword();
+    test_audit_10_discovery_helpers_code48_instid_and_detail_path();
+    test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " win32 pipe test failure(s)\n";

@@ -143,6 +143,15 @@ struct WinFileIoOps {
     BulkEndpoints endpoints,
     bool start_pump);
 
+[[nodiscard]] Status make_winusb_pipe_and_init_rtc(
+    WinUsbApi api,
+    HANDLE dev_handle,
+    WinUsbInterfaceHandle primary_iface,
+    WinUsbInterfaceHandle assoc_iface,
+    WinUsbInterfaceHandle data_iface,
+    BulkEndpoints endpoints,
+    std::unique_ptr<BytePipe>& out_pipe);
+
 [[nodiscard]] std::unique_ptr<BytePipe> make_overlapped_file_pipe(
     HANDLE file_handle,
     std::size_t max_write_chunk,
@@ -153,5 +162,9 @@ struct WinFileIoOps {
 [[nodiscard]] std::optional<GUID> parse_guid_string(std::wstring_view text) noexcept;
 [[nodiscard]] std::vector<GUID> parse_reg_multi_sz_guids(std::span<const wchar_t> buf);
 [[nodiscard]] DWORD clamp_win32_wait_timeout_ms(std::int64_t remaining_ms) noexcept;
+[[nodiscard]] bool is_blocked_driver_problem(ULONG problem) noexcept;
+[[nodiscard]] bool devnode_instance_ids_match(std::string_view lhs, std::string_view rhs) noexcept;
+[[nodiscard]] std::optional<std::wstring> extract_interface_detail_path(
+    std::span<const std::uint8_t> detail_buf);
 
 } // namespace openport2::detail::win32_test

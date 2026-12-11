@@ -46,6 +46,9 @@ struct ScopedHandle {
     }
 
     void reset(HANDLE next = nullptr) noexcept {
+        if (handle == next) {
+            return;
+        }
         if (is_valid_handle(handle)) {
             CloseHandle(handle);
         }
@@ -71,6 +74,7 @@ struct ScopedHandle {
     case ERROR_INVALID_HANDLE:
     case ERROR_NOT_READY:
     case ERROR_BROKEN_PIPE:
+    case ERROR_OPERATION_ABORTED:
         return true;
     default:
         return false;

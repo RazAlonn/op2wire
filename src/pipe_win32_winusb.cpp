@@ -143,6 +143,27 @@ public:
         }
 
         swallow_arp_reply(150U);
+
+        bool pump_dead = false;
+        PipeReadStatus stop_status = PipeReadStatus::Disconnected;
+        std::string stop_error;
+        {
+            std::lock_guard<std::mutex> lock(ring_mutex_);
+            if (pump_stopped_) {
+                pump_dead = true;
+                stop_status = pump_stop_status_;
+                stop_error = pump_error_;
+            }
+        }
+        if (pump_dead) {
+            close();
+            return Status::failure(
+                stop_status == PipeReadStatus::IoError ? Err::IoError : Err::Disconnected,
+                stop_error.empty()
+                    ? "OpenPort 2.0 WinUSB read pump stopped during initialization"
+                    : std::move(stop_error));
+        }
+
         return Status::success();
     }
 
@@ -151,6 +172,7 @@ public:
             return Status::success();
         }
 
+        const std::lock_guard<std::mutex> write_op_lock(write_op_mutex_);
         const WriteGuard wg(*this);
         if (!wg.active()) {
             return Status::failure(Err::Disconnected, "OpenPort 2.0 WinUSB handle is closed");
@@ -158,6 +180,9 @@ public:
 
         std::size_t offset = 0U;
         while (offset < data.size()) {
+            if (closed_.load(std::memory_order_acquire)) {
+                return Status::failure(Err::Disconnected, "OpenPort 2.0 WinUSB handle is closed");
+            }
             const std::size_t chunk = std::min(data.size() - offset, kDirectMaxWriteChunk);
             ResetEvent(write_event_.handle);
 
@@ -186,7 +211,7 @@ public:
                             Err::Timeout,
                             format_win32_error("WinUSB write timed out", ov_err));
                     }
-                    if (is_disconnect_error(ov_err) || ov_err == ERROR_OPERATION_ABORTED) {
+                    if (is_disconnect_error(ov_err)) {
                         return Status::failure(
                             Err::Disconnected,
                             format_win32_error("WinUSB write failed", ov_err));
@@ -230,12 +255,13 @@ public:
                     return Status::failure(Err::Timeout, "WinUSB write timed out");
                 }
                 if (wait_rc != WAIT_OBJECT_0 + 1U) {
+                    const DWORD wait_err = GetLastError();
                     api_.abort_pipe(data_iface_, endpoints_.bulk_out);
                     DWORD drained = 0U;
                     api_.get_overlapped_result(data_iface_, &ov, &drained, TRUE);
                     return Status::failure(
                         Err::IoError,
-                        format_win32_error("WinUSB write wait failed", GetLastError()));
+                        format_win32_error("WinUSB write wait failed", wait_err));
                 }
 
                 DWORD ov_written = 0U;
@@ -246,7 +272,7 @@ public:
                             Err::Timeout,
                             format_win32_error("WinUSB overlapped write timed out", ov_err));
                     }
-                    if (is_disconnect_error(ov_err) || ov_err == ERROR_OPERATION_ABORTED) {
+                    if (is_disconnect_error(ov_err)) {
                         return Status::failure(
                             Err::Disconnected,
                             format_win32_error("WinUSB write failed", ov_err));
@@ -275,13 +301,26 @@ public:
         }
 
         std::unique_lock<std::mutex> lock(ring_mutex_);
-        if (ring_size_ == 0U && !pump_stopped_ && !closed_.load(std::memory_order_acquire) &&
-            timeout_ms > 0U) {
+        if (closed_.load(std::memory_order_acquire)) {
+            return PipeReadResult{
+                PipeReadStatus::Disconnected,
+                0U,
+                pump_error_.empty() ? "OpenPort 2.0 WinUSB closed" : pump_error_};
+        }
+
+        if (ring_size_ == 0U && !pump_stopped_ && timeout_ms > 0U) {
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
             ring_cv_.wait_until(lock, deadline, [this] {
                 return ring_size_ > 0U || pump_stopped_ || closed_.load(std::memory_order_acquire);
             });
+        }
+
+        if (closed_.load(std::memory_order_acquire)) {
+            return PipeReadResult{
+                PipeReadStatus::Disconnected,
+                0U,
+                pump_error_.empty() ? "OpenPort 2.0 WinUSB closed" : pump_error_};
         }
 
         if (ring_size_ > 0U) {
@@ -294,9 +333,9 @@ public:
             return PipeReadResult{PipeReadStatus::Ok, to_copy, {}};
         }
 
-        if (pump_stopped_ || closed_.load(std::memory_order_acquire)) {
+        if (pump_stopped_) {
             return PipeReadResult{
-                PipeReadStatus::Disconnected,
+                pump_stop_status_,
                 0U,
                 pump_error_.empty() ? "OpenPort 2.0 WinUSB disconnected" : pump_error_};
         }
@@ -324,6 +363,8 @@ public:
 
         {
             std::lock_guard<std::mutex> ring_lock(ring_mutex_);
+            ring_head_ = 0U;
+            ring_size_ = 0U;
         }
         ring_cv_.notify_all();
 
@@ -468,6 +509,9 @@ private:
                 const DWORD err = GetLastError();
                 if (!closed_.load(std::memory_order_acquire)) {
                     std::lock_guard<std::mutex> lock(ring_mutex_);
+                    pump_stop_status_ =
+                        is_disconnect_error(err) ? PipeReadStatus::Disconnected
+                                                 : PipeReadStatus::IoError;
                     pump_error_ = format_win32_error("WinUSB bulk read failed", err);
                 }
                 return false;
@@ -490,6 +534,9 @@ private:
         slot.sync_ready = false;
         if (!closed_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(ring_mutex_);
+            pump_stop_status_ =
+                is_disconnect_error(err) ? PipeReadStatus::Disconnected
+                                         : PipeReadStatus::IoError;
             pump_error_ = format_win32_error("WinUSB bulk read submit failed", err);
         }
         return false;
@@ -507,6 +554,7 @@ private:
             if (!slot.event.valid()) {
                 std::lock_guard<std::mutex> lock(ring_mutex_);
                 pump_stopped_ = true;
+                pump_stop_status_ = PipeReadStatus::IoError;
                 pump_error_ = "Failed to create WinUSB read slot event";
                 ring_cv_.notify_all();
                 return;
@@ -529,8 +577,10 @@ private:
                 break;
             }
             if (rc != WAIT_OBJECT_0 + 1U) {
+                const DWORD wait_err = GetLastError();
                 std::lock_guard<std::mutex> lock(ring_mutex_);
-                pump_error_ = format_win32_error("WinUSB wait failed", GetLastError());
+                pump_stop_status_ = PipeReadStatus::IoError;
+                pump_error_ = format_win32_error("WinUSB wait failed", wait_err);
                 break;
             }
 
@@ -554,6 +604,9 @@ private:
                     slot.pending = false;
                     if (!closed_.load(std::memory_order_acquire)) {
                         std::lock_guard<std::mutex> lock(ring_mutex_);
+                        pump_stop_status_ =
+                            is_disconnect_error(err) ? PipeReadStatus::Disconnected
+                                                     : PipeReadStatus::IoError;
                         pump_error_ = format_win32_error("WinUSB bulk read failed", err);
                     }
                     fatal = true;
@@ -611,6 +664,7 @@ private:
     bool close_complete_ = false;
     std::atomic<bool> closed_{false};
 
+    std::mutex write_op_mutex_;
     std::mutex write_mutex_;
     std::condition_variable write_done_cv_;
     std::size_t active_writes_ = 0U;
@@ -621,6 +675,7 @@ private:
     std::size_t ring_head_ = 0U;
     std::size_t ring_size_ = 0U;
     bool pump_stopped_ = false;
+    PipeReadStatus pump_stop_status_ = PipeReadStatus::Disconnected;
     std::string pump_error_;
 
     std::thread pump_thread_;
@@ -723,7 +778,12 @@ Status open_winusb_pipe(
     api.reset_pipe(data_iface, endpoints->bulk_out);
 
     ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    const DWORD cancel_err = cancel_ev.valid() ? ERROR_SUCCESS : GetLastError();
+    ScopedHandle write_ev(
+        cancel_ev.valid() ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr);
+    const DWORD ev_err = !cancel_ev.valid()
+                             ? cancel_err
+                             : (write_ev.valid() ? ERROR_SUCCESS : GetLastError());
     if (!cancel_ev.valid() || !write_ev.valid()) {
         if (assoc_iface != nullptr) {
             api.free_iface(assoc_iface);
@@ -731,7 +791,7 @@ Status open_winusb_pipe(
         api.free_iface(primary_iface);
         return Status::failure(
             Err::IoError,
-            format_win32_error("Failed to create WinUSB synchronization events", GetLastError()));
+            format_win32_error("Failed to create WinUSB synchronization events", ev_err));
     }
 
     auto pipe = std::make_unique<WinUsbPipe>(
@@ -762,9 +822,21 @@ void WinUsbApi::unload() noexcept {
         FreeLibrary(module);
         module = nullptr;
     }
+    initialize = nullptr;
+    free_iface = nullptr;
+    get_associated_interface = nullptr;
+    query_interface_settings = nullptr;
+    query_pipe = nullptr;
+    set_pipe_policy = nullptr;
+    read_pipe = nullptr;
+    write_pipe = nullptr;
+    reset_pipe = nullptr;
+    abort_pipe = nullptr;
+    get_overlapped_result = nullptr;
 }
 
 bool WinUsbApi::load() noexcept {
+    unload();
     module = LoadLibraryExW(L"winusb.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (module == nullptr) {
         return false;
@@ -796,14 +868,23 @@ std::unique_ptr<BytePipe> make_winusb_pipe(
     WinUsbInterfaceHandle data_iface,
     BulkEndpoints endpoints,
     bool start_pump) {
+    ScopedHandle owned_dev(dev_handle);
     ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!cancel_ev.valid() || !write_ev.valid()) {
+        if (api.free_iface != nullptr) {
+            if (assoc_iface != nullptr) {
+                api.free_iface(assoc_iface);
+            }
+            if (primary_iface != nullptr) {
+                api.free_iface(primary_iface);
+            }
+        }
         return nullptr;
     }
     auto pipe = std::make_unique<WinUsbPipe>(
         std::move(api),
-        ScopedHandle(dev_handle),
+        std::move(owned_dev),
         primary_iface,
         assoc_iface,
         data_iface,
@@ -814,6 +895,53 @@ std::unique_ptr<BytePipe> make_winusb_pipe(
         pipe->start_pump_only();
     }
     return pipe;
+}
+
+Status make_winusb_pipe_and_init_rtc(
+    WinUsbApi api,
+    HANDLE dev_handle,
+    WinUsbInterfaceHandle primary_iface,
+    WinUsbInterfaceHandle assoc_iface,
+    WinUsbInterfaceHandle data_iface,
+    BulkEndpoints endpoints,
+    std::unique_ptr<BytePipe>& out_pipe) {
+    out_pipe.reset();
+    ScopedHandle owned_dev(dev_handle);
+    ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    const DWORD cancel_err = cancel_ev.valid() ? ERROR_SUCCESS : GetLastError();
+    ScopedHandle write_ev(
+        cancel_ev.valid() ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr);
+    const DWORD ev_err = !cancel_ev.valid()
+                             ? cancel_err
+                             : (write_ev.valid() ? ERROR_SUCCESS : GetLastError());
+    if (!cancel_ev.valid() || !write_ev.valid()) {
+        if (api.free_iface != nullptr) {
+            if (assoc_iface != nullptr) {
+                api.free_iface(assoc_iface);
+            }
+            if (primary_iface != nullptr) {
+                api.free_iface(primary_iface);
+            }
+        }
+        return Status::failure(
+            Err::IoError,
+            format_win32_error("Failed to create WinUSB synchronization events", ev_err));
+    }
+    auto pipe = std::make_unique<WinUsbPipe>(
+        std::move(api),
+        std::move(owned_dev),
+        primary_iface,
+        assoc_iface,
+        data_iface,
+        endpoints,
+        std::move(cancel_ev),
+        std::move(write_ev));
+    const Status init_st = pipe->start_pump_and_init_rtc();
+    if (!init_st.ok()) {
+        return init_st;
+    }
+    out_pipe = std::move(pipe);
+    return Status::success();
 }
 
 } // namespace win32_test

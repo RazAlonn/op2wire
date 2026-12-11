@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <memory>
 #include <optional>
@@ -37,6 +38,7 @@ constexpr GUID kComPortInterfaceGuid{
     {0x9CU, 0xE4U, 0x08U, 0x00U, 0x3EU, 0x30U, 0x1FU, 0x73U}};
 
 constexpr ULONG kProbDriverFailedLoad = 39U;
+constexpr ULONG kProbDriverBlocked = 48U;
 constexpr ULONG kProbUnsignedDriver = 52U;
 
 struct ScopedDevInfo {
@@ -287,7 +289,7 @@ struct ScopedRegKey {
         0U,
         &required,
         nullptr);
-    if (required == 0U) {
+    if (required < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
         return std::nullopt;
     }
 
@@ -308,7 +310,8 @@ struct ScopedRegKey {
         return std::nullopt;
     }
 
-    return std::wstring(detail->DevicePath);
+    return win32_test::extract_interface_detail_path(
+        std::span<const std::uint8_t>(detail_buf.data(), detail_buf.size()));
 }
 
 enum class WinTransportKind : std::uint8_t {
@@ -462,10 +465,14 @@ struct WinCandidate {
                 ULONG problem = 0U;
                 if (CM_Get_DevNode_Status(&status, &problem, dev_data.DevInst, 0U) == CR_SUCCESS &&
                     (status & DN_HAS_PROBLEM) != 0U &&
-                    (problem == kProbDriverFailedLoad || problem == kProbUnsignedDriver)) {
+                    win32_test::is_blocked_driver_problem(problem)) {
                     WinCandidate cand;
                     cand.kind = WinTransportKind::Blocked;
-                    cand.id = "win-blocked:" + to_lower_ascii(inst_id);
+                    const std::string blocked_key =
+                        !inst_id.empty()
+                            ? to_lower_ascii(inst_id)
+                            : ("devinst-" + std::to_string(dev_data.DevInst));
+                    cand.id = "win-blocked:" + blocked_key;
                     cand.label = "OpenPort 2.0 (Driver Blocked, Code " +
                                  std::to_string(problem) + ")";
                     cand.health = EndpointHealth::DriverBlocked;
@@ -476,7 +483,7 @@ struct WinCandidate {
                     continue;
                 }
 
-                if (seen_instances.contains(to_lower_ascii(inst_id))) {
+                if (inst_id.empty() || seen_instances.contains(to_lower_ascii(inst_id))) {
                     continue;
                 }
 
@@ -528,7 +535,7 @@ struct WinCandidate {
                         }
                         const std::string matched_inst =
                             wide_to_utf8(query_devnode_instance_id(matched_dev.DevInst));
-                        if (to_lower_ascii(matched_inst) != to_lower_ascii(inst_id)) {
+                        if (!win32_test::devnode_instance_ids_match(matched_inst, inst_id)) {
                             continue;
                         }
 
@@ -745,6 +752,50 @@ std::vector<GUID> parse_reg_multi_sz_guids(std::span<const wchar_t> buf) {
         }
     }
     return guids;
+}
+
+bool is_blocked_driver_problem(ULONG problem) noexcept {
+    return problem == kProbDriverFailedLoad || problem == kProbDriverBlocked ||
+           problem == kProbUnsignedDriver;
+}
+
+bool devnode_instance_ids_match(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.empty() || rhs.empty() || lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0U; i < lhs.size(); ++i) {
+        const char a = (lhs[i] >= 'A' && lhs[i] <= 'Z')
+                           ? static_cast<char>(lhs[i] - 'A' + 'a')
+                           : lhs[i];
+        const char b = (rhs[i] >= 'A' && rhs[i] <= 'Z')
+                           ? static_cast<char>(rhs[i] - 'A' + 'a')
+                           : rhs[i];
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<std::wstring> extract_interface_detail_path(
+    std::span<const std::uint8_t> detail_buf) {
+    if (detail_buf.size() < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
+        return std::nullopt;
+    }
+    constexpr std::size_t kPathOffset = offsetof(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+    const std::size_t avail_bytes = detail_buf.size() - kPathOffset;
+    const std::size_t max_chars = avail_bytes / sizeof(wchar_t);
+    if (max_chars == 0U) {
+        return std::nullopt;
+    }
+    std::wstring path(max_chars, L'\0');
+    std::memcpy(path.data(), detail_buf.data() + kPathOffset, max_chars * sizeof(wchar_t));
+    const std::size_t len = wcsnlen(path.data(), max_chars);
+    if (len == 0U) {
+        return std::nullopt;
+    }
+    path.resize(len);
+    return path;
 }
 
 } // namespace win32_test

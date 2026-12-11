@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -101,6 +102,7 @@ public:
             return Status::success();
         }
 
+        const std::lock_guard<std::mutex> write_op_lock(write_op_mutex_);
         const IoGuard io(*this);
         if (!io.active()) {
             return Status::failure(Err::Disconnected, "OpenPort 2.0 handle is closed");
@@ -108,6 +110,9 @@ public:
 
         std::size_t offset = 0U;
         while (offset < data.size()) {
+            if (closed_.load(std::memory_order_acquire)) {
+                return Status::failure(Err::Disconnected, "OpenPort 2.0 handle is closed");
+            }
             const std::size_t chunk = std::min(data.size() - offset, max_write_chunk_);
             ResetEvent(write_event_.handle);
 
@@ -156,12 +161,13 @@ public:
                     return Status::failure(Err::Timeout, "OpenPort 2.0 write timed out");
                 }
                 if (wait_rc != WAIT_OBJECT_0 + 1U) {
+                    const DWORD wait_err = GetLastError();
                     ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
                     ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE);
                     return Status::failure(
                         Err::IoError,
-                        format_win32_error("OpenPort 2.0 write wait failed", GetLastError()));
+                        format_win32_error("OpenPort 2.0 write wait failed", wait_err));
                 }
 
                 if (ops_.get_overlapped_result(io.handle(), &ov, &written, FALSE) == FALSE) {
@@ -171,7 +177,7 @@ public:
                             Err::Timeout,
                             format_win32_error("OpenPort 2.0 overlapped write timed out", ov_err));
                     }
-                    if (is_disconnect_error(ov_err) || ov_err == ERROR_OPERATION_ABORTED) {
+                    if (is_disconnect_error(ov_err)) {
                         return Status::failure(
                             Err::Disconnected,
                             format_win32_error("OpenPort 2.0 write failed", ov_err));
@@ -203,6 +209,7 @@ public:
             return PipeReadResult{PipeReadStatus::Ok, 0U, {}};
         }
 
+        const std::lock_guard<std::mutex> read_op_lock(read_op_mutex_);
         const IoGuard io(*this);
         if (!io.active()) {
             return PipeReadResult{PipeReadStatus::Disconnected, 0U, "OpenPort 2.0 handle is closed"};
@@ -210,8 +217,13 @@ public:
 
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        const DWORD read_len = static_cast<DWORD>(
+            std::min<std::size_t>(buffer.size(), std::numeric_limits<DWORD>::max()));
 
         for (;;) {
+            if (closed_.load(std::memory_order_acquire)) {
+                return PipeReadResult{PipeReadStatus::Disconnected, 0U, "OpenPort 2.0 closed"};
+            }
             const auto now = std::chrono::steady_clock::now();
             DWORD remaining_ms = 0U;
             bool clamped = false;
@@ -233,7 +245,7 @@ public:
             const BOOL ok = ops_.read_file(
                 io.handle(),
                 buffer.data(),
-                static_cast<DWORD>(buffer.size()),
+                read_len,
                 &bytes_read,
                 &ov);
 
@@ -280,13 +292,14 @@ public:
                     return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
                 }
                 if (wait_rc != WAIT_OBJECT_0 + 1U) {
+                    const DWORD wait_err = GetLastError();
                     ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
                     ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE);
                     return PipeReadResult{
                         PipeReadStatus::IoError,
                         0U,
-                        format_win32_error("OpenPort 2.0 read wait failed", GetLastError())};
+                        format_win32_error("OpenPort 2.0 read wait failed", wait_err)};
                 }
 
                 if (ops_.get_overlapped_result(io.handle(), &ov, &bytes_read, FALSE) == FALSE) {
@@ -370,6 +383,8 @@ private:
         HANDLE handle_ = nullptr;
     };
 
+    std::mutex write_op_mutex_;
+    std::mutex read_op_mutex_;
     std::mutex handle_mutex_;
     std::condition_variable io_done_cv_;
     std::size_t active_ops_ = 0U;
@@ -494,6 +509,7 @@ std::unique_ptr<BytePipe> make_overlapped_file_pipe(
     std::size_t max_write_chunk,
     bool is_serial,
     WinFileIoOps ops) {
+    ScopedHandle owned_file(file_handle);
     ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     ScopedHandle read_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -501,7 +517,7 @@ std::unique_ptr<BytePipe> make_overlapped_file_pipe(
         return nullptr;
     }
     return std::make_unique<WinOverlappedFilePipe>(
-        ScopedHandle(file_handle),
+        std::move(owned_file),
         std::move(cancel_ev),
         std::move(read_ev),
         std::move(write_ev),
