@@ -1,0 +1,16 @@
+build/
+out/
+.vs/
+.vscode/
+.cache/
+compile_commands.json
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.exe
+*.lib
+*.a
+*.o
+.DS_Store

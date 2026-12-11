@@ -1,0 +1,260 @@
+#include "openport_wire.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::cerr << "FAIL wire_tests.cpp:" << line << ": " << expr << '\n';
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check_impl((expr), #expr, __LINE__)
+
+std::vector<std::uint8_t> as_bytes(std::string_view text) {
+    std::vector<std::uint8_t> out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        out.push_back(static_cast<std::uint8_t>(ch));
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> make_ar5(
+    std::uint8_t flags,
+    std::uint32_t ts_us,
+    std::uint32_t can_id,
+    std::span<const std::uint8_t> payload) {
+    std::vector<std::uint8_t> rec;
+    rec.push_back(static_cast<std::uint8_t>('a'));
+    rec.push_back(static_cast<std::uint8_t>('r'));
+    rec.push_back(static_cast<std::uint8_t>('5'));
+    rec.push_back(static_cast<std::uint8_t>(9U + payload.size()));
+    rec.push_back(flags);
+    rec.push_back(static_cast<std::uint8_t>((ts_us >> 24U) & 0xFFU));
+    rec.push_back(static_cast<std::uint8_t>((ts_us >> 16U) & 0xFFU));
+    rec.push_back(static_cast<std::uint8_t>((ts_us >> 8U) & 0xFFU));
+    rec.push_back(static_cast<std::uint8_t>(ts_us & 0xFFU));
+    rec.push_back(static_cast<std::uint8_t>((can_id >> 24U) & 0xFFU));
+    rec.push_back(static_cast<std::uint8_t>((can_id >> 16U) & 0xFFU));
+    rec.push_back(static_cast<std::uint8_t>((can_id >> 8U) & 0xFFU));
+    rec.push_back(static_cast<std::uint8_t>(can_id & 0xFFU));
+    rec.insert(rec.end(), payload.begin(), payload.end());
+    return rec;
+}
+
+void test_sequence_counter_wraparound() {
+    openport2::wire::SequenceCounter seq;
+    CHECK(seq.next() == 1U);
+    CHECK(seq.next() == 2U);
+
+    seq.reset(0xFFFEU);
+    CHECK(seq.next() == 0xFFFFU);
+    CHECK(seq.next() == 1U);
+    CHECK(seq.next() == 2U);
+}
+
+void test_command_builders() {
+    using namespace openport2;
+    using namespace openport2::wire;
+
+    CHECK(build_identify() == as_bytes("\r\n\r\nati\r\n"));
+    CHECK(build_reset_channels(1U) == as_bytes("ata 1\r\n"));
+    CHECK(build_connect_can(500'000U, 2U) == as_bytes("ato5 0 500000 0 2\r\n"));
+    CHECK(build_set_loopback(false, 3U) == as_bytes("ats5 3 0 3\r\n"));
+    CHECK(build_set_loopback(true, 4U) == as_bytes("ats5 3 1 4\r\n"));
+    CHECK(build_disconnect_can(5U) == as_bytes("atc5 5\r\n"));
+    CHECK(build_reset_device(6U) == as_bytes("atz 6\r\n"));
+    CHECK(build_remove_filter(7U, 8U) == as_bytes("atk5 7 8\r\n"));
+    CHECK(build_clear_filters(9U) == as_bytes("atk5 -1 9\r\n"));
+    CHECK(build_stop_periodic(12U, 13U) == as_bytes("atn5 12 13\r\n"));
+    CHECK(build_clear_periodic(14U) == as_bytes("atl5 14\r\n"));
+    CHECK(build_read_vbatt(15U) == as_bytes("atr 16 15\r\n"));
+
+    // Hardware pass filter with big-endian mask/pattern.
+    {
+        std::vector<std::uint8_t> expected = as_bytes("atf5 1 0 4 20\r\n");
+        const std::array<std::uint8_t, 8> bin = {0x00, 0x00, 0x07, 0xFF, 0x00, 0x00, 0x06, 0xB0};
+        expected.insert(expected.end(), bin.begin(), bin.end());
+        CHECK(build_add_pass_filter(0x7FFU, 0x6B0U, 20U) == expected);
+    }
+
+    // Blocking TX with ISO15765_FRAME_PAD (0x40 = 64).
+    {
+        const std::array<std::uint8_t, 6> payload = {0xA0, 0x0F, 0x8A, 0xFF, 0x32, 0xFF};
+        std::vector<std::uint8_t> expected = as_bytes("att5 10 64 250000 21\r\n");
+        const std::array<std::uint8_t, 4> id_be = {0x00, 0x00, 0x07, 0x40};
+        expected.insert(expected.end(), id_be.begin(), id_be.end());
+        expected.insert(expected.end(), payload.begin(), payload.end());
+        CHECK(build_tx_can_blocking(0x740U, payload, 250U, TxFlags::PadTo8, 21U) == expected);
+    }
+
+    // Fire-and-forget TX (timeout_ms == 0 -> 50000 us, no seq, true DLC).
+    {
+        const std::array<std::uint8_t, 3> payload = {0x11, 0x22, 0x33};
+        std::vector<std::uint8_t> expected = as_bytes("att5 7 0 50000\r\n");
+        const std::array<std::uint8_t, 4> id_be = {0x00, 0x00, 0x02, 0x00};
+        expected.insert(expected.end(), id_be.begin(), id_be.end());
+        expected.insert(expected.end(), payload.begin(), payload.end());
+        CHECK(build_tx_can_async(0x200U, payload, TxFlags::None) == expected);
+    }
+
+    // Periodic TX (atm5 5000 0 64 11 <seq>).
+    {
+        const std::array<std::uint8_t, 7> payload = {0x01, 0xC0, 0x00, 0x10, 0x00, 0x03, 0x01};
+        std::vector<std::uint8_t> expected = as_bytes("atm5 5000 0 64 11 22\r\n");
+        const std::array<std::uint8_t, 4> id_be = {0x00, 0x00, 0x02, 0x00};
+        expected.insert(expected.end(), id_be.begin(), id_be.end());
+        expected.insert(expected.end(), payload.begin(), payload.end());
+        CHECK(build_start_periodic(0x200U, payload, 5U, TxFlags::PadTo8, 22U) == expected);
+    }
+}
+
+void test_ar5_flag_bits_and_payload_hazards() {
+    using namespace openport2;
+    using namespace openport2::wire;
+
+    // Payload intentionally embeds "ar5", "\r\n", and ASCII reply fragments.
+    const std::array<std::uint8_t, 8> hazard_payload = {
+        static_cast<std::uint8_t>('a'),
+        static_cast<std::uint8_t>('r'),
+        static_cast<std::uint8_t>('5'),
+        static_cast<std::uint8_t>('\r'),
+        static_cast<std::uint8_t>('\n'),
+        static_cast<std::uint8_t>('a'),
+        static_cast<std::uint8_t>('r'),
+        static_cast<std::uint8_t>('o'),
+    };
+    const std::array<std::uint8_t, 2> short_payload = {0xDE, 0xAD};
+
+    std::vector<std::uint8_t> stream;
+    auto append = [&](const std::vector<std::uint8_t>& chunk) {
+        stream.insert(stream.end(), chunk.begin(), chunk.end());
+    };
+
+    // Leading CRLF + unsolicited WinUSB RTC ack + normal hazard frame.
+    append(as_bytes("\r\narp 5 0\r\n"));
+    append(make_ar5(0x00U, 0xFFFFFFFEU, 0x00000300U, hazard_payload));
+    // Suppressed frame (bit 0x08) must be silently dropped.
+    append(make_ar5(kAr5FlagSuppress, 0x00000001U, 0x00000740U, short_payload));
+    // Suppressed + extended (0x08 | 0x02) must still be dropped.
+    append(make_ar5(static_cast<std::uint8_t>(kAr5FlagSuppress | kAr5FlagExtendedId),
+                    0x00000002U,
+                    0x18DAF110U,
+                    short_payload));
+    // Extended 29-bit frame (0x02).
+    append(make_ar5(kAr5FlagExtendedId, 0x00000003U, 0x18DAF110U, short_payload));
+    // TX echo frame (0x20) with DLC=0.
+    append(make_ar5(kAr5FlagTxEcho, 0x80000001U, 0x00000200U, {}));
+    // Extended + TX echo (0x22).
+    append(make_ar5(static_cast<std::uint8_t>(kAr5FlagExtendedId | kAr5FlagTxEcho),
+                    0x01020304U,
+                    0x12345678U,
+                    short_payload));
+    // Non-CAN short ar5 event record (body_len = 5) must be skipped without breaking sync.
+    stream.insert(stream.end(), {'a', 'r', '5', 5U, 0x00U, 0x01U, 0x02U, 0x03U, 0x04U});
+    // Followed immediately by ASCII replies.
+    append(as_bytes("aro 42\r\n"));
+    append(as_bytes("arr 16 12650 43\r\n"));
+    append(as_bytes("arf 5 3 44\r\n"));
+    append(as_bytes("arm 5 9 45\r\n"));
+    append(as_bytes("are 9 46\r\n"));
+    append(as_bytes("ari main code version : 1.17.4877\r\n"));
+
+    // Verify identical parse across 1-byte, 7-byte, and 64-byte USB chunking.
+    for (const std::size_t chunk_size : {std::size_t{1U}, std::size_t{7U}, std::size_t{64U}}) {
+        StreamDemuxer demuxer;
+        std::vector<RxFrame> frames;
+        std::vector<WireReply> replies;
+
+        for (std::size_t off = 0U; off < stream.size(); off += chunk_size) {
+            const std::size_t n = std::min(chunk_size, stream.size() - off);
+            demuxer.feed(std::span<const std::uint8_t>(stream.data() + off, n), frames, replies);
+        }
+
+        CHECK(demuxer.pending_bytes() == 0U);
+        CHECK(frames.size() == 4U);
+        if (frames.size() == 4U) {
+            CHECK(frames[0].can_id == 0x300U);
+            CHECK(frames[0].timestamp_us == 0xFFFFFFFEU);
+            CHECK(frames[0].dlc == 8U);
+            CHECK(!frames[0].is_extended);
+            CHECK(!frames[0].is_tx_echo);
+            CHECK(std::equal(frames[0].payload().begin(), frames[0].payload().end(), hazard_payload.begin()));
+
+            CHECK(frames[1].can_id == 0x18DAF110U);
+            CHECK(frames[1].timestamp_us == 3U);
+            CHECK(frames[1].dlc == 2U);
+            CHECK(frames[1].is_extended);
+            CHECK(!frames[1].is_tx_echo);
+            CHECK(frames[1].data[0] == 0xDE && frames[1].data[1] == 0xAD);
+
+            CHECK(frames[2].can_id == 0x200U);
+            CHECK(frames[2].timestamp_us == 0x80000001U);
+            CHECK(frames[2].dlc == 0U);
+            CHECK(!frames[2].is_extended);
+            CHECK(frames[2].is_tx_echo);
+
+            CHECK(frames[3].can_id == 0x12345678U);
+            CHECK(frames[3].timestamp_us == 0x01020304U);
+            CHECK(frames[3].is_extended);
+            CHECK(frames[3].is_tx_echo);
+        }
+
+        CHECK(replies.size() == 7U);
+        if (replies.size() == 7U) {
+            CHECK(replies[0].kind == ReplyKind::ParamAck);
+
+            CHECK(replies[1].kind == ReplyKind::Ok);
+            CHECK(replies[1].has_seq && replies[1].seq == 42U);
+
+            CHECK(replies[2].kind == ReplyKind::ReadValue);
+            CHECK(replies[2].proto_or_param == 16U);
+            CHECK(replies[2].value == 12650U);
+            CHECK(replies[2].has_seq && replies[2].seq == 43U);
+
+            CHECK(replies[3].kind == ReplyKind::FilterStarted);
+            CHECK(replies[3].proto_or_param == 5U);
+            CHECK(replies[3].value == 3U);
+            CHECK(replies[3].has_seq && replies[3].seq == 44U);
+
+            CHECK(replies[4].kind == ReplyKind::PeriodicStarted);
+            CHECK(replies[4].proto_or_param == 5U);
+            CHECK(replies[4].value == 9U);
+            CHECK(replies[4].has_seq && replies[4].seq == 45U);
+
+            CHECK(replies[5].kind == ReplyKind::Error);
+            CHECK(replies[5].error_code == 9);
+            CHECK(replies[5].has_seq && replies[5].seq == 46U);
+
+            CHECK(replies[6].kind == ReplyKind::Version);
+            CHECK(replies[6].text == "1.17.4877");
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    test_sequence_counter_wraparound();
+    test_command_builders();
+    test_ar5_flag_bits_and_payload_hazards();
+
+    if (g_failures != 0) {
+        std::cerr << "openport2_wire_tests: " << g_failures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "openport2_wire_tests: ALL PASSED\n";
+    return 0;
+}
