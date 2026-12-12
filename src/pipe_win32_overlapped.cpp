@@ -366,6 +366,7 @@ public:
                 DWORD drained = 0U;
                 ops_.get_overlapped_result(handle_.handle, &rx_ov_, &drained, TRUE);
                 rx_pending_ = false;
+                rx_owner_thread_id_ = 0U;
             }
             rx_offset_ = 0U;
             rx_len_ = 0U;
@@ -412,6 +413,7 @@ private:
 
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        bool recovered_aborted_irp = false;
 
         for (;;) {
             if (closed_.load(std::memory_order_acquire)) {
@@ -447,7 +449,16 @@ private:
                     if (bytes_read > 0U) {
                         return deliver_direct_bytes_locked(buffer, static_cast<std::size_t>(bytes_read));
                     }
-                    return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                    if (timeout_ms == 0U || std::chrono::steady_clock::now() >= deadline) {
+                        return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                    }
+                    if (WaitForSingleObject(cancel_event_.handle, 1U) == WAIT_OBJECT_0) {
+                        return PipeReadResult{
+                            PipeReadStatus::Disconnected,
+                            0U,
+                            "OpenPort 2.0 closed"};
+                    }
+                    continue;
                 }
 
                 const DWORD err = GetLastError();
@@ -464,6 +475,7 @@ private:
                         format_win32_error("OpenPort 2.0 read failed", err)};
                 }
                 rx_pending_ = true;
+                rx_owner_thread_id_ = GetCurrentThreadId();
             }
 
             const std::array<HANDLE, 2> waits = {cancel_event_.handle, read_event_.handle};
@@ -474,6 +486,7 @@ private:
                 DWORD drained = 0U;
                 ops_.get_overlapped_result(handle, &rx_ov_, &drained, TRUE);
                 rx_pending_ = false;
+                rx_owner_thread_id_ = 0U;
                 return PipeReadResult{
                     PipeReadStatus::Disconnected,
                     0U,
@@ -491,6 +504,7 @@ private:
                 DWORD drained = 0U;
                 ops_.get_overlapped_result(handle, &rx_ov_, &drained, TRUE);
                 rx_pending_ = false;
+                rx_owner_thread_id_ = 0U;
                 return PipeReadResult{
                     PipeReadStatus::IoError,
                     0U,
@@ -498,40 +512,72 @@ private:
             }
 
             DWORD bytes_read = 0U;
-            const BOOL ov_ok = ops_.get_overlapped_result(handle, &rx_ov_, &bytes_read, FALSE);
+            BOOL ov_ok = ops_.get_overlapped_result(handle, &rx_ov_, &bytes_read, FALSE);
             if (ov_ok == FALSE) {
-                const DWORD ov_err = GetLastError();
+                DWORD ov_err = GetLastError();
                 if (ov_err == ERROR_IO_INCOMPLETE) {
-                    if (timeout_ms == 0U || std::chrono::steady_clock::now() >= deadline) {
-                        return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                    // Clear a stale manual-reset event signal so WaitForMultipleObjects blocks,
+                    // then re-check once so a completion right before ResetEvent is not lost.
+                    ResetEvent(read_event_.handle);
+                    ov_ok = ops_.get_overlapped_result(handle, &rx_ov_, &bytes_read, FALSE);
+                    if (ov_ok == FALSE) {
+                        ov_err = GetLastError();
+                        if (ov_err == ERROR_IO_INCOMPLETE) {
+                            if (timeout_ms == 0U || std::chrono::steady_clock::now() >= deadline) {
+                                return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                            }
+                            continue;
+                        }
                     }
-                    continue;
                 }
-                rx_pending_ = false;
-                if (ov_err == ERROR_OPERATION_ABORTED &&
-                    closed_.load(std::memory_order_acquire)) {
+                if (ov_ok == FALSE) {
+                    const DWORD owner_tid = rx_owner_thread_id_;
+                    rx_pending_ = false;
+                    rx_owner_thread_id_ = 0U;
+                    if (ov_err == ERROR_OPERATION_ABORTED) {
+                        if (closed_.load(std::memory_order_acquire)) {
+                            return PipeReadResult{
+                                PipeReadStatus::Disconnected,
+                                0U,
+                                "OpenPort 2.0 closed"};
+                        }
+                        if (!recovered_aborted_irp &&
+                            owner_tid != 0U &&
+                            GetCurrentThreadId() != owner_tid &&
+                            WaitForSingleObject(cancel_event_.handle, 0U) != WAIT_OBJECT_0) {
+                            // Windows aborts pending IRPs when the issuing thread exits.
+                            // Re-arm once on the current thread before declaring a disconnect.
+                            recovered_aborted_irp = true;
+                            continue;
+                        }
+                    }
+                    if (is_disconnect_error(ov_err)) {
+                        return PipeReadResult{
+                            PipeReadStatus::Disconnected,
+                            0U,
+                            format_win32_error("OpenPort 2.0 read disconnected", ov_err)};
+                    }
                     return PipeReadResult{
-                        PipeReadStatus::Disconnected,
+                        PipeReadStatus::IoError,
                         0U,
-                        "OpenPort 2.0 closed"};
+                        format_win32_error("OpenPort 2.0 overlapped read failed", ov_err)};
                 }
-                if (is_disconnect_error(ov_err)) {
-                    return PipeReadResult{
-                        PipeReadStatus::Disconnected,
-                        0U,
-                        format_win32_error("OpenPort 2.0 read disconnected", ov_err)};
-                }
-                return PipeReadResult{
-                    PipeReadStatus::IoError,
-                    0U,
-                    format_win32_error("OpenPort 2.0 overlapped read failed", ov_err)};
             }
 
             rx_pending_ = false;
+            rx_owner_thread_id_ = 0U;
             if (bytes_read > 0U) {
                 return deliver_direct_bytes_locked(buffer, static_cast<std::size_t>(bytes_read));
             }
-            return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+            if (timeout_ms == 0U || std::chrono::steady_clock::now() >= deadline) {
+                return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+            }
+            if (WaitForSingleObject(cancel_event_.handle, 1U) == WAIT_OBJECT_0) {
+                return PipeReadResult{
+                    PipeReadStatus::Disconnected,
+                    0U,
+                    "OpenPort 2.0 closed"};
+            }
         }
     }
     class IoGuard {
@@ -584,6 +630,7 @@ private:
     std::size_t rx_len_ = 0U;
     OVERLAPPED rx_ov_{};
     bool rx_pending_ = false;
+    DWORD rx_owner_thread_id_ = 0U;
 };
 
 } // namespace

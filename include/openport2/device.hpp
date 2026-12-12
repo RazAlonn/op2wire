@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,6 +24,7 @@ enum class Err {
     ProtocolError,
     InvalidArgument,
     IoError,
+    Cancelled,
 };
 
 struct [[nodiscard]] Status {
@@ -117,7 +119,8 @@ class BytePipe;
     std::unique_ptr<BytePipe> pipe,
     std::string label,
     std::uint32_t can_bitrate,
-    std::unique_ptr<Device>& out_device);
+    std::unique_ptr<Device>& out_device,
+    const std::atomic<bool>* cancel = nullptr);
 } // namespace detail
 
 class Device {
@@ -131,7 +134,8 @@ public:
     [[nodiscard]] static Status open(
         std::unique_ptr<Device>& out,
         std::uint32_t can_bitrate = 500'000U,
-        std::string_view endpoint_id = {});
+        std::string_view endpoint_id = {},
+        const std::atomic<bool>* cancel = nullptr);
 
     [[nodiscard]] Status add_pass_filter(
         std::uint32_t mask,
@@ -181,7 +185,8 @@ private:
         std::unique_ptr<detail::BytePipe> pipe,
         std::string label,
         std::uint32_t can_bitrate,
-        std::unique_ptr<Device>& out_device);
+        std::unique_ptr<Device>& out_device,
+        const std::atomic<bool>* cancel);
 };
 
 } // namespace openport2

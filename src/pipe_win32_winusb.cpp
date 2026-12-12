@@ -689,6 +689,7 @@ Status open_winusb_pipe(
     const std::wstring& open_path,
     std::string_view label,
     std::unique_ptr<BytePipe>& out_pipe) {
+    out_pipe.reset();
     WinUsbApi api;
     if (!api.load()) {
         return Status::failure(
@@ -708,109 +709,11 @@ Status open_winusb_pipe(
         return map_open_error(GetLastError(), label);
     }
 
-    WinUsbInterfaceHandle primary_iface = nullptr;
-    if (api.initialize(dev_handle.handle, &primary_iface) == FALSE || primary_iface == nullptr) {
-        return Status::failure(
-            Err::IoError,
-            format_win32_error("WinUsb_Initialize failed", GetLastError()));
-    }
-
-    WinUsbInterfaceHandle assoc_iface = nullptr;
-    WinUsbInterfaceHandle data_iface = nullptr;
-    std::optional<BulkEndpoints> endpoints = find_bulk_endpoints(api, primary_iface);
-    if (endpoints.has_value()) {
-        data_iface = primary_iface;
-    } else {
-        for (UCHAR assoc_idx = 0U; assoc_idx < 4U; ++assoc_idx) {
-            WinUsbInterfaceHandle candidate_iface = nullptr;
-            if (api.get_associated_interface(primary_iface, assoc_idx, &candidate_iface) == FALSE) {
-                break;
-            }
-            const auto found = find_bulk_endpoints(api, candidate_iface);
-            if (found.has_value()) {
-                assoc_iface = candidate_iface;
-                data_iface = candidate_iface;
-                endpoints = found;
-                break;
-            }
-            api.free_iface(candidate_iface);
-        }
-    }
-
-    if (!endpoints.has_value() || data_iface == nullptr) {
-        if (assoc_iface != nullptr) {
-            api.free_iface(assoc_iface);
-        }
-        api.free_iface(primary_iface);
-        return Status::failure(
-            Err::IoError,
-            "OpenPort 2.0 WinUSB interface does not expose bulk IN and OUT pipes");
-    }
-
-    UCHAR enable = 1U;
-    ULONG tx_timeout = kDriverWriteTimeoutMs;
-    api.set_pipe_policy(
-        data_iface,
-        endpoints->bulk_in,
-        kWinUsbPolicyRawIo,
-        sizeof(enable),
-        &enable);
-    api.set_pipe_policy(
-        data_iface,
-        endpoints->bulk_in,
-        kWinUsbPolicyAutoClearStall,
-        sizeof(enable),
-        &enable);
-    api.set_pipe_policy(
-        data_iface,
-        endpoints->bulk_out,
-        kWinUsbPolicyAutoClearStall,
-        sizeof(enable),
-        &enable);
-    api.set_pipe_policy(
-        data_iface,
-        endpoints->bulk_out,
-        kWinUsbPolicyPipeTransferTimeout,
-        sizeof(tx_timeout),
-        &tx_timeout);
-
-    api.reset_pipe(data_iface, endpoints->bulk_in);
-    api.reset_pipe(data_iface, endpoints->bulk_out);
-
-    ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    const DWORD cancel_err = cancel_ev.valid() ? ERROR_SUCCESS : GetLastError();
-    ScopedHandle write_ev(
-        cancel_ev.valid() ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr);
-    const DWORD ev_err = !cancel_ev.valid()
-                             ? cancel_err
-                             : (write_ev.valid() ? ERROR_SUCCESS : GetLastError());
-    if (!cancel_ev.valid() || !write_ev.valid()) {
-        if (assoc_iface != nullptr) {
-            api.free_iface(assoc_iface);
-        }
-        api.free_iface(primary_iface);
-        return Status::failure(
-            Err::IoError,
-            format_win32_error("Failed to create WinUSB synchronization events", ev_err));
-    }
-
-    auto pipe = std::make_unique<WinUsbPipe>(
+    return win32_test::open_winusb_pipe_with_api(
         std::move(api),
-        std::move(dev_handle),
-        primary_iface,
-        assoc_iface,
-        data_iface,
-        *endpoints,
-        std::move(cancel_ev),
-        std::move(write_ev));
-
-    const Status init_st = pipe->start_pump_and_init_rtc();
-    if (!init_st.ok()) {
-        return init_st;
-    }
-
-    out_pipe = std::move(pipe);
-    return Status::success();
+        dev_handle.release(),
+        label,
+        out_pipe);
 }
 
 } // namespace win32
@@ -942,6 +845,111 @@ Status make_winusb_pipe_and_init_rtc(
     }
     out_pipe = std::move(pipe);
     return Status::success();
+}
+
+Status open_winusb_pipe_with_api(
+    WinUsbApi api,
+    HANDLE dev_handle,
+    std::string_view label,
+    std::unique_ptr<BytePipe>& out_pipe) {
+    out_pipe.reset();
+    ScopedHandle owned_dev(dev_handle);
+
+    WinUsbInterfaceHandle primary_iface = nullptr;
+    if (api.initialize == nullptr) {
+        return Status::failure(Err::IoError, "WinUsb_Initialize function pointer is null");
+    }
+    if (api.initialize(owned_dev.handle, &primary_iface) == FALSE) {
+        const DWORD err = GetLastError();
+        switch (err) {
+        case ERROR_ACCESS_DENIED:
+        case ERROR_SHARING_VIOLATION:
+        case ERROR_BUSY:
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:
+        case ERROR_DEV_NOT_EXIST:
+        case ERROR_DEVICE_NOT_CONNECTED:
+            return map_open_error(err, label);
+        default:
+            return Status::failure(
+                Err::IoError,
+                format_win32_error("WinUsb_Initialize failed", err));
+        }
+    }
+    if (primary_iface == nullptr) {
+        return Status::failure(Err::IoError, "WinUsb_Initialize returned null interface handle");
+    }
+
+    WinUsbInterfaceHandle assoc_iface = nullptr;
+    WinUsbInterfaceHandle data_iface = nullptr;
+    std::optional<BulkEndpoints> endpoints = find_bulk_endpoints(api, primary_iface);
+    if (endpoints.has_value()) {
+        data_iface = primary_iface;
+    } else if (api.get_associated_interface != nullptr) {
+        for (UCHAR assoc_idx = 0U; assoc_idx < 4U; ++assoc_idx) {
+            WinUsbInterfaceHandle candidate_iface = nullptr;
+            if (api.get_associated_interface(primary_iface, assoc_idx, &candidate_iface) == FALSE) {
+                break;
+            }
+            const auto found = find_bulk_endpoints(api, candidate_iface);
+            if (found.has_value()) {
+                assoc_iface = candidate_iface;
+                data_iface = candidate_iface;
+                endpoints = found;
+                break;
+            }
+            api.free_iface(candidate_iface);
+        }
+    }
+
+    if (!endpoints.has_value() || data_iface == nullptr) {
+        if (assoc_iface != nullptr) {
+            api.free_iface(assoc_iface);
+        }
+        api.free_iface(primary_iface);
+        return Status::failure(
+            Err::IoError,
+            "OpenPort 2.0 WinUSB interface does not expose bulk IN and OUT pipes");
+    }
+
+    UCHAR enable = 1U;
+    ULONG tx_timeout = kDriverWriteTimeoutMs;
+    api.set_pipe_policy(
+        data_iface,
+        endpoints->bulk_in,
+        kWinUsbPolicyRawIo,
+        sizeof(enable),
+        &enable);
+    api.set_pipe_policy(
+        data_iface,
+        endpoints->bulk_in,
+        kWinUsbPolicyAutoClearStall,
+        sizeof(enable),
+        &enable);
+    api.set_pipe_policy(
+        data_iface,
+        endpoints->bulk_out,
+        kWinUsbPolicyAutoClearStall,
+        sizeof(enable),
+        &enable);
+    api.set_pipe_policy(
+        data_iface,
+        endpoints->bulk_out,
+        kWinUsbPolicyPipeTransferTimeout,
+        sizeof(tx_timeout),
+        &tx_timeout);
+
+    api.reset_pipe(data_iface, endpoints->bulk_in);
+    api.reset_pipe(data_iface, endpoints->bulk_out);
+
+    return make_winusb_pipe_and_init_rtc(
+        std::move(api),
+        owned_dev.release(),
+        primary_iface,
+        assoc_iface,
+        data_iface,
+        *endpoints,
+        out_pipe);
 }
 
 } // namespace win32_test

@@ -2,6 +2,7 @@
 
 #include "openport2/device.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -57,6 +58,7 @@ struct PlatformOpenHooks {
     std::uint32_t can_bitrate,
     std::string_view endpoint_id,
     const PlatformOpenHooks& hooks,
-    std::unique_ptr<Device>& out_device);
+    std::unique_ptr<Device>& out_device,
+    const std::atomic<bool>* cancel = nullptr);
 
 } // namespace openport2::detail

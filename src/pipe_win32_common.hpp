@@ -85,6 +85,7 @@ struct ScopedHandle {
     switch (err) {
     case ERROR_ACCESS_DENIED:
     case ERROR_SHARING_VIOLATION:
+    case ERROR_BUSY:
         return Status::failure(
             Err::Busy,
             std::string(label) + " is in use by another application (Win32 error " +

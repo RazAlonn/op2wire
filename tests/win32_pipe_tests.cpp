@@ -1919,6 +1919,370 @@ void test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup() {
     }
 }
 
+void test_direct_read_io_incomplete_resets_event_no_spin() {
+    struct IncompleteMock {
+        int ov_calls = 0;
+        bool complete_on_second_check = false;
+        LPVOID armed_buf = nullptr;
+    };
+    static IncompleteMock* g_inc_mock = nullptr;
+
+    // 1. Spurious manual-reset event signal with ERROR_IO_INCOMPLETE does not tight-spin.
+    {
+        IncompleteMock mock;
+        g_inc_mock = &mock;
+
+        w32::WinFileIoOps ops = w32::default_win_file_io_ops();
+        ops.read_file = [](HANDLE, LPVOID buf, DWORD, LPDWORD, LPOVERLAPPED ov) -> BOOL {
+            g_inc_mock->armed_buf = buf;
+            if (ov != nullptr && ov->hEvent != nullptr) {
+                // Leave manual-reset read_event_ signaled while returning ERROR_IO_PENDING.
+                SetEvent(ov->hEvent);
+            }
+            SetLastError(ERROR_IO_PENDING);
+            return FALSE;
+        };
+        ops.cancel_io_ex = [](HANDLE, LPOVERLAPPED) -> BOOL { return TRUE; };
+        ops.get_overlapped_result = [](HANDLE, LPOVERLAPPED, LPDWORD transferred, BOOL wait) -> BOOL {
+            if (wait != FALSE) {
+                if (transferred != nullptr) {
+                    *transferred = 0U;
+                }
+                SetLastError(ERROR_OPERATION_ABORTED);
+                return FALSE;
+            }
+            ++g_inc_mock->ov_calls;
+            SetLastError(ERROR_IO_INCOMPLETE);
+            return FALSE;
+        };
+
+        HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(dummy_handle != nullptr);
+        auto pipe = w32::make_overlapped_file_pipe(
+            dummy_handle,
+            w32::kDirectMaxWriteChunk,
+            false,
+            ops);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::array<std::uint8_t, 16> buf{};
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto res = pipe->read_some(buf, 25U);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(mock.ov_calls <= 4);
+            CHECK(elapsed_ms >= 15);
+            pipe->close();
+        }
+        g_inc_mock = nullptr;
+    }
+
+    // 2. Completion arriving right before ResetEvent is captured on the post-reset re-check.
+    {
+        IncompleteMock mock;
+        mock.complete_on_second_check = true;
+        g_inc_mock = &mock;
+
+        w32::WinFileIoOps ops = w32::default_win_file_io_ops();
+        ops.read_file = [](HANDLE, LPVOID buf, DWORD, LPDWORD, LPOVERLAPPED ov) -> BOOL {
+            g_inc_mock->armed_buf = buf;
+            if (ov != nullptr && ov->hEvent != nullptr) {
+                SetEvent(ov->hEvent);
+            }
+            SetLastError(ERROR_IO_PENDING);
+            return FALSE;
+        };
+        ops.cancel_io_ex = [](HANDLE, LPOVERLAPPED) -> BOOL { return TRUE; };
+        ops.get_overlapped_result = [](HANDLE, LPOVERLAPPED, LPDWORD transferred, BOOL wait) -> BOOL {
+            if (wait != FALSE) {
+                if (transferred != nullptr) {
+                    *transferred = 0U;
+                }
+                SetLastError(ERROR_OPERATION_ABORTED);
+                return FALSE;
+            }
+            ++g_inc_mock->ov_calls;
+            if (g_inc_mock->complete_on_second_check && g_inc_mock->ov_calls == 2) {
+                if (g_inc_mock->armed_buf != nullptr) {
+                    std::memcpy(g_inc_mock->armed_buf, "OK", 2U);
+                }
+                if (transferred != nullptr) {
+                    *transferred = 2U;
+                }
+                return TRUE;
+            }
+            SetLastError(ERROR_IO_INCOMPLETE);
+            return FALSE;
+        };
+
+        HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(dummy_handle != nullptr);
+        auto pipe = w32::make_overlapped_file_pipe(
+            dummy_handle,
+            w32::kDirectMaxWriteChunk,
+            false,
+            ops);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::array<std::uint8_t, 16> buf{};
+            const auto res = pipe->read_some(buf, 50U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+            CHECK(res.bytes_read == 2U);
+            CHECK(buf[0] == 'O' && buf[1] == 'K');
+            CHECK(mock.ov_calls == 2);
+            pipe->close();
+        }
+        g_inc_mock = nullptr;
+    }
+}
+
+void test_direct_read_zero_byte_completion_respects_timeout() {
+    // 1. Synchronous 0-byte ReadFile completion waits until timeout_ms instead of returning instantly.
+    {
+        w32::WinFileIoOps ops = make_mock_file_io_ops();
+        ops.read_file = [](HANDLE, LPVOID, DWORD, LPDWORD bytes_read, LPOVERLAPPED) -> BOOL {
+            if (bytes_read != nullptr) {
+                *bytes_read = 0U;
+            }
+            return TRUE;
+        };
+
+        HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(dummy_handle != nullptr);
+        auto pipe = w32::make_overlapped_file_pipe(
+            dummy_handle,
+            w32::kDirectMaxWriteChunk,
+            false,
+            ops);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::array<std::uint8_t, 16> buf{};
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto res = pipe->read_some(buf, 30U);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(elapsed_ms >= 20);
+            pipe->close();
+        }
+    }
+
+    // 2. Overlapped 0-byte GetOverlappedResult completion also respects timeout_ms.
+    {
+        w32::WinFileIoOps ops = make_mock_file_io_ops();
+        ops.read_file = [](HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED) -> BOOL {
+            SetLastError(ERROR_IO_PENDING);
+            return FALSE;
+        };
+        ops.wait_for_multiple_objects = [](DWORD, const HANDLE*, BOOL, DWORD) -> DWORD {
+            return WAIT_OBJECT_0 + 1U;
+        };
+        ops.get_overlapped_result = [](HANDLE, LPOVERLAPPED, LPDWORD transferred, BOOL) -> BOOL {
+            if (transferred != nullptr) {
+                *transferred = 0U;
+            }
+            return TRUE;
+        };
+
+        HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(dummy_handle != nullptr);
+        auto pipe = w32::make_overlapped_file_pipe(
+            dummy_handle,
+            w32::kDirectMaxWriteChunk,
+            false,
+            ops);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::array<std::uint8_t, 16> buf{};
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto res = pipe->read_some(buf, 30U);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(elapsed_ms >= 20);
+            pipe->close();
+        }
+    }
+}
+
+void test_direct_read_recovers_after_issuing_thread_exit_995() {
+    const std::wstring pipe_name =
+        L"\\\\.\\pipe\\openport2_thread_exit_995_" + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64());
+
+    openport2::detail::win32::ScopedHandle server(CreateNamedPipeW(
+        pipe_name.c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        1U,
+        4096U,
+        4096U,
+        0U,
+        nullptr));
+    CHECK(server.valid());
+    if (!server.valid()) {
+        return;
+    }
+
+    openport2::detail::win32::ScopedHandle connect_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    CHECK(connect_ev.valid());
+    OVERLAPPED connect_ov{};
+    connect_ov.hEvent = connect_ev.handle;
+    const BOOL conn_ok = ConnectNamedPipe(server.handle, &connect_ov);
+    const DWORD conn_err = conn_ok == FALSE ? GetLastError() : ERROR_SUCCESS;
+    CHECK(conn_ok != FALSE || conn_err == ERROR_IO_PENDING || conn_err == ERROR_PIPE_CONNECTED);
+
+    HANDLE client = CreateFileW(
+        pipe_name.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0U,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED,
+        nullptr);
+    CHECK(openport2::detail::win32::is_valid_handle(client));
+    if (!openport2::detail::win32::is_valid_handle(client)) {
+        return;
+    }
+
+    if (conn_ok == FALSE && conn_err == ERROR_IO_PENDING) {
+        DWORD unused = 0U;
+        CHECK(GetOverlappedResult(server.handle, &connect_ov, &unused, TRUE) != FALSE);
+    }
+
+    auto pipe = w32::make_overlapped_file_pipe(
+        client,
+        w32::kDirectMaxWriteChunk,
+        false,
+        w32::default_win_file_io_ops());
+    CHECK(pipe != nullptr);
+    if (!pipe) {
+        return;
+    }
+
+    // Thread A arms the persistent direct-mode ReadFile IRP, times out, and exits.
+    // Windows aborts Thread A's pending IRP with ERROR_OPERATION_ABORTED (995).
+    std::thread thread_a([&] {
+        std::array<std::uint8_t, 32> buf{};
+        const auto res = pipe->read_some(buf, 20U);
+        CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+    });
+    thread_a.join();
+
+    // Server sends peer data over the still-healthy named pipe.
+    constexpr std::string_view kPayload = "HELLO_AFTER_995";
+    openport2::detail::win32::ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    OVERLAPPED write_ov{};
+    write_ov.hEvent = write_ev.handle;
+    DWORD written = 0U;
+    const BOOL wr_ok = WriteFile(
+        server.handle,
+        kPayload.data(),
+        static_cast<DWORD>(kPayload.size()),
+        &written,
+        &write_ov);
+    if (wr_ok == FALSE) {
+        CHECK(GetLastError() == ERROR_IO_PENDING);
+        CHECK(GetOverlappedResult(server.handle, &write_ov, &written, TRUE) != FALSE);
+    }
+    CHECK(written == static_cast<DWORD>(kPayload.size()));
+
+    // Thread B must recover from the thread-exit 995 once and deliver the peer data.
+    const std::string got = read_exact(*pipe, kPayload.size(), 1000U);
+    CHECK(got == kPayload);
+
+    pipe->close();
+}
+
+void test_winusb_initialize_busy_and_access_denied_map_to_busy() {
+    static DWORD g_init_err = ERROR_SUCCESS;
+
+    auto make_failing_init_api = []() {
+        w32::WinUsbApi api = make_mock_winusb_api();
+        api.initialize = [](HANDLE, w32::WinUsbInterfaceHandle*) -> BOOL {
+            SetLastError(g_init_err);
+            return FALSE;
+        };
+        return api;
+    };
+
+    // 1. ERROR_BUSY (170, STATUS_DEVICE_BUSY from winusb.sys) -> Err::Busy
+    {
+        g_init_err = ERROR_BUSY;
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st = w32::open_winusb_pipe_with_api(
+            make_failing_init_api(),
+            nullptr,
+            "OpenPort 2.0 (WinUSB)",
+            pipe);
+        CHECK(st.err == openport2::Err::Busy);
+        CHECK(pipe == nullptr);
+        CHECK(st.detail.find("170") != std::string::npos);
+        CHECK(st.detail.find("OpenPort 2.0 (WinUSB)") != std::string::npos);
+        CHECK(!st.guidance.empty());
+    }
+
+    // 2. ERROR_ACCESS_DENIED (5) -> Err::Busy
+    {
+        g_init_err = ERROR_ACCESS_DENIED;
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st = w32::open_winusb_pipe_with_api(
+            make_failing_init_api(),
+            nullptr,
+            "OpenPort 2.0 (WinUSB)",
+            pipe);
+        CHECK(st.err == openport2::Err::Busy);
+        CHECK(pipe == nullptr);
+        CHECK(st.detail.find("5") != std::string::npos);
+        CHECK(!st.guidance.empty());
+    }
+
+    // 3. ERROR_SHARING_VIOLATION (32) -> Err::Busy
+    {
+        g_init_err = ERROR_SHARING_VIOLATION;
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st = w32::open_winusb_pipe_with_api(
+            make_failing_init_api(),
+            nullptr,
+            "OpenPort 2.0 (WinUSB)",
+            pipe);
+        CHECK(st.err == openport2::Err::Busy);
+        CHECK(pipe == nullptr);
+    }
+
+    // 4. ERROR_DEVICE_NOT_CONNECTED (1167) -> Err::NotFound
+    {
+        g_init_err = ERROR_DEVICE_NOT_CONNECTED;
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st = w32::open_winusb_pipe_with_api(
+            make_failing_init_api(),
+            nullptr,
+            "OpenPort 2.0 (WinUSB)",
+            pipe);
+        CHECK(st.err == openport2::Err::NotFound);
+        CHECK(pipe == nullptr);
+    }
+
+    // 5. Other Win32 errors preserve "WinUsb_Initialize failed" detail as Err::IoError.
+    {
+        g_init_err = ERROR_GEN_FAILURE;
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st = w32::open_winusb_pipe_with_api(
+            make_failing_init_api(),
+            nullptr,
+            "OpenPort 2.0 (WinUSB)",
+            pipe);
+        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.detail.find("WinUsb_Initialize failed") != std::string::npos);
+        CHECK(st.detail.find("31") != std::string::npos);
+        CHECK(pipe == nullptr);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1947,6 +2311,10 @@ int main(int argc, char** argv) {
     test_direct_read_keeps_irp_armed_across_timeouts_and_drains_on_close();
     test_audit_10_discovery_helpers_code48_instid_and_detail_path();
     test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup();
+    test_direct_read_io_incomplete_resets_event_no_spin();
+    test_direct_read_zero_byte_completion_respects_timeout();
+    test_direct_read_recovers_after_issuing_thread_exit_995();
+    test_winusb_initialize_busy_and_access_denied_map_to_busy();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " win32 pipe test failure(s)\n";

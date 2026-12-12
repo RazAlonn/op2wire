@@ -21,6 +21,7 @@ namespace openport2 {
 namespace {
 
 constexpr std::uint32_t kReaderPollMs = 50U;
+constexpr std::uint32_t kCancelWaitSliceMs = 25U;
 constexpr std::uint32_t kIdentifyFirstTimeoutMs = 500U;
 constexpr std::uint32_t kDefaultCmdTimeoutMs = 1000U;
 constexpr std::uint32_t kCloseCmdTimeoutMs = 150U;
@@ -83,6 +84,64 @@ constexpr std::int32_t kJ2534ErrDeviceInUse = 0x0E;
             {},
             code);
     }
+}
+
+[[nodiscard]] bool is_cancelled(const std::atomic<bool>* cancel) noexcept {
+    return cancel != nullptr && cancel->load(std::memory_order_acquire);
+}
+
+[[nodiscard]] Status cancelled_status() {
+    return Status::failure(Err::Cancelled, "OpenPort 2.0 open cancelled");
+}
+
+[[nodiscard]] int endpoint_health_priority(EndpointHealth health) noexcept {
+    switch (health) {
+    case EndpointHealth::DriverBlocked:
+        return 3;
+    case EndpointHealth::PermissionDenied:
+        return 2;
+    case EndpointHealth::Busy:
+        return 1;
+    case EndpointHealth::Ready:
+        return 0;
+    }
+    return 0;
+}
+
+[[nodiscard]] std::optional<Status> best_non_ready_endpoint_status(const ProbeResult& probed) {
+    const Endpoint* best = nullptr;
+    for (const Endpoint& ep : probed.endpoints) {
+        if (ep.health == EndpointHealth::Ready) {
+            continue;
+        }
+        if (best == nullptr ||
+            endpoint_health_priority(ep.health) > endpoint_health_priority(best->health)) {
+            best = &ep;
+        }
+    }
+    if (best == nullptr) {
+        return std::nullopt;
+    }
+    switch (best->health) {
+    case EndpointHealth::DriverBlocked:
+        return Status::failure(
+            Err::DriverBlocked,
+            "OpenPort 2.0 driver is blocked by Windows",
+            best->guidance);
+    case EndpointHealth::PermissionDenied:
+        return Status::failure(
+            Err::PermissionDenied,
+            "Permission denied opening OpenPort 2.0",
+            best->guidance);
+    case EndpointHealth::Busy:
+        return Status::failure(
+            Err::Busy,
+            "OpenPort 2.0 is in use by another application",
+            best->guidance);
+    case EndpointHealth::Ready:
+        break;
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -271,7 +330,11 @@ struct Device::Impl {
         bool expect_version,
         std::uint16_t expected_seq,
         std::uint32_t timeout_ms,
-        wire::WireReply& out_reply) {
+        wire::WireReply& out_reply,
+        const std::atomic<bool>* cancel = nullptr) {
+        if (is_cancelled(cancel)) {
+            return cancelled_status();
+        }
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (closed_ || disconnected_) {
@@ -323,14 +386,31 @@ struct Device::Impl {
 
         {
             std::unique_lock<std::mutex> lock(state_mutex_);
-            reply_cv_.wait_until(lock, deadline, [this] {
-                return pending_.reply.has_value() || closed_ || disconnected_;
-            });
+            if (cancel == nullptr) {
+                reply_cv_.wait_until(lock, deadline, [this] {
+                    return pending_.reply.has_value() || closed_ || disconnected_;
+                });
+            } else {
+                const auto slice = std::chrono::milliseconds(kCancelWaitSliceMs);
+                while (!pending_.reply.has_value() && !closed_ && !disconnected_ &&
+                       !is_cancelled(cancel)) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) {
+                        break;
+                    }
+                    const auto wake_at = std::min(deadline, now + slice);
+                    reply_cv_.wait_until(lock, wake_at, [this] {
+                        return pending_.reply.has_value() || closed_ || disconnected_;
+                    });
+                }
+            }
 
             if (pending_.reply.has_value()) {
                 received = std::move(pending_.reply);
             } else if (closed_ || disconnected_) {
                 fail_status = disconnected_status_locked();
+            } else if (is_cancelled(cancel)) {
+                fail_status = cancelled_status();
             } else {
                 timed_out = true;
             }
@@ -352,11 +432,15 @@ struct Device::Impl {
     [[nodiscard]] Status send_sequenced(
         Builder&& build_cmd,
         std::uint32_t timeout_ms,
-        wire::WireReply& out_reply) {
+        wire::WireReply& out_reply,
+        const std::atomic<bool>* cancel = nullptr) {
+        if (is_cancelled(cancel)) {
+            return cancelled_status();
+        }
         std::lock_guard<std::mutex> cmd_lock(cmd_mutex_);
         const std::uint16_t seq = seq_.next();
         const std::vector<std::uint8_t> bytes = build_cmd(seq);
-        return transact_with_cmd_lock(bytes, false, seq, timeout_ms, out_reply);
+        return transact_with_cmd_lock(bytes, false, seq, timeout_ms, out_reply, cancel);
     }
 
     [[nodiscard]] Status expect_ok_reply(const wire::WireReply& reply) const {
@@ -369,7 +453,12 @@ struct Device::Impl {
         return Status::failure(Err::ProtocolError, "Unexpected OpenPort 2.0 reply");
     }
 
-    [[nodiscard]] Status initialize(std::uint32_t can_bitrate) {
+    [[nodiscard]] Status initialize(
+        std::uint32_t can_bitrate,
+        const std::atomic<bool>* cancel = nullptr) {
+        if (is_cancelled(cancel)) {
+            return cancelled_status();
+        }
         start_reader();
 
         // 1. Identify firmware version: \r\n\r\nati\r\n -> ari main code version : <ver>
@@ -384,13 +473,16 @@ struct Device::Impl {
             Status last_err = Status::success();
             bool identified = false;
             for (std::size_t attempt = 0U; attempt < kAttemptTimeouts.size(); ++attempt) {
+                if (is_cancelled(cancel)) {
+                    return cancelled_status();
+                }
                 const bool has_retry = (attempt + 1U) < kAttemptTimeouts.size();
                 wire::WireReply reply;
-                const Status st =
-                    transact_with_cmd_lock(cmd, true, 0U, kAttemptTimeouts[attempt], reply);
+                const Status st = transact_with_cmd_lock(
+                    cmd, true, 0U, kAttemptTimeouts[attempt], reply, cancel);
                 if (!st.ok()) {
                     last_err = st;
-                    if (st.err == Err::Timeout && has_retry) {
+                    if (st.err == Err::Timeout && has_retry && !is_cancelled(cancel)) {
                         continue;
                     }
                     return st;
@@ -398,7 +490,7 @@ struct Device::Impl {
                 if (reply.kind == wire::ReplyKind::Error) {
                     last_err = map_device_error(reply.error_code);
                     if (last_err.err != Err::Disconnected && last_err.err != Err::Busy &&
-                        has_retry) {
+                        has_retry && !is_cancelled(cancel)) {
                         continue;
                     }
                     return last_err;
@@ -406,7 +498,7 @@ struct Device::Impl {
                 if (reply.kind != wire::ReplyKind::Version) {
                     last_err =
                         Status::failure(Err::ProtocolError, "Unexpected reply to OpenPort 2.0 ati");
-                    if (has_retry) {
+                    if (has_retry && !is_cancelled(cancel)) {
                         continue;
                     }
                     return last_err;
@@ -426,7 +518,8 @@ struct Device::Impl {
             const Status st = send_sequenced(
                 [](std::uint16_t seq) { return wire::build_reset_channels(seq); },
                 kDefaultCmdTimeoutMs,
-                reply);
+                reply,
+                cancel);
             if (!st.ok()) {
                 return st;
             }
@@ -444,7 +537,8 @@ struct Device::Impl {
                     return wire::build_connect_can(can_bitrate, seq);
                 },
                 kDefaultCmdTimeoutMs,
-                reply);
+                reply,
+                cancel);
             if (!st.ok()) {
                 return st;
             }
@@ -460,7 +554,8 @@ struct Device::Impl {
             const Status st = send_sequenced(
                 [](std::uint16_t seq) { return wire::build_set_loopback(false, seq); },
                 kDefaultCmdTimeoutMs,
-                reply);
+                reply,
+                cancel);
             if (!st.ok()) {
                 return st;
             }
@@ -571,7 +666,8 @@ Status open_with_pipe(
     std::unique_ptr<BytePipe> pipe,
     std::string label,
     std::uint32_t can_bitrate,
-    std::unique_ptr<Device>& out_device) {
+    std::unique_ptr<Device>& out_device,
+    const std::atomic<bool>* cancel) {
     out_device.reset();
 
     if (pipe == nullptr) {
@@ -580,9 +676,13 @@ Status open_with_pipe(
     if (can_bitrate == 0U) {
         return Status::failure(Err::InvalidArgument, "CAN bitrate must be greater than zero");
     }
+    if (is_cancelled(cancel)) {
+        pipe->close();
+        return cancelled_status();
+    }
 
     auto impl = std::make_unique<Device::Impl>(std::move(pipe), std::move(label));
-    const Status st = impl->initialize(can_bitrate);
+    const Status st = impl->initialize(can_bitrate, cancel);
     if (!st.ok()) {
         impl->shutdown(false);
         return st;
@@ -596,13 +696,17 @@ Status open_with_hooks(
     std::uint32_t can_bitrate,
     std::string_view endpoint_id,
     const PlatformOpenHooks& hooks,
-    std::unique_ptr<Device>& out_device) {
+    std::unique_ptr<Device>& out_device,
+    const std::atomic<bool>* cancel) {
     out_device.reset();
     if (can_bitrate == 0U) {
         return Status::failure(Err::InvalidArgument, "CAN bitrate must be greater than zero");
     }
     if (!hooks.open_pipe) {
         return Status::failure(Err::IoError, "OpenPort 2.0 platform opener is not configured");
+    }
+    if (is_cancelled(cancel)) {
+        return cancelled_status();
     }
 
     if (!endpoint_id.empty()) {
@@ -612,7 +716,7 @@ Status open_with_hooks(
         if (!st.ok()) {
             return st;
         }
-        return open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device);
+        return open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device, cancel);
     }
 
     if (!hooks.probe) {
@@ -622,10 +726,13 @@ Status open_with_hooks(
         if (!st.ok()) {
             return st;
         }
-        return open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device);
+        return open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device, cancel);
     }
 
     const ProbeResult probed = hooks.probe();
+    if (is_cancelled(cancel)) {
+        return cancelled_status();
+    }
     bool tried_ready = false;
     std::optional<Status> best_failure;
     auto record_failure = [&](Status st) {
@@ -639,6 +746,9 @@ Status open_with_hooks(
         if (ep.health != EndpointHealth::Ready) {
             continue;
         }
+        if (is_cancelled(cancel)) {
+            return cancelled_status();
+        }
         tried_ready = true;
         std::unique_ptr<BytePipe> pipe;
         std::string label;
@@ -650,14 +760,24 @@ Status open_with_hooks(
         if (label.empty()) {
             label = ep.label;
         }
-        const Status ost = open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device);
+        const Status ost =
+            open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device, cancel);
         if (ost.ok()) {
             return Status::success();
+        }
+        if (ost.err == Err::Cancelled) {
+            return ost;
         }
         record_failure(ost);
     }
 
     if (tried_ready && best_failure.has_value()) {
+        if (best_failure->err == Err::NotFound) {
+            if (std::optional<Status> non_ready = best_non_ready_endpoint_status(probed);
+                non_ready.has_value()) {
+                return std::move(*non_ready);
+            }
+        }
         return std::move(*best_failure);
     }
 
@@ -701,14 +821,15 @@ Device::~Device() {
 Status Device::open(
     std::unique_ptr<Device>& out,
     std::uint32_t can_bitrate,
-    std::string_view endpoint_id) {
+    std::string_view endpoint_id,
+    const std::atomic<bool>* cancel) {
     const detail::PlatformOpenHooks hooks{
         []() { return detail::platform_probe(); },
         [](std::string_view id, std::unique_ptr<detail::BytePipe>& pipe, std::string& label) {
             return detail::platform_open_pipe(id, pipe, label);
         },
     };
-    return detail::open_with_hooks(can_bitrate, endpoint_id, hooks, out);
+    return detail::open_with_hooks(can_bitrate, endpoint_id, hooks, out, cancel);
 }
 
 Status Device::add_pass_filter(

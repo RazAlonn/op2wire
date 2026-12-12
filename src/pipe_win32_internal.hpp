@@ -153,6 +153,12 @@ struct WinFileIoOps {
     BulkEndpoints endpoints,
     std::unique_ptr<BytePipe>& out_pipe);
 
+[[nodiscard]] Status open_winusb_pipe_with_api(
+    WinUsbApi api,
+    HANDLE dev_handle,
+    std::string_view label,
+    std::unique_ptr<BytePipe>& out_pipe);
+
 [[nodiscard]] std::unique_ptr<BytePipe> make_overlapped_file_pipe(
     HANDLE file_handle,
     std::size_t max_write_chunk,

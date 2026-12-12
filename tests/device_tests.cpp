@@ -1173,6 +1173,191 @@ void test_auto_open_falls_back_across_ready_candidates() {
     }
 }
 
+void test_open_cooperative_cancel_aborts_ati_and_skips_candidates() {
+    struct SilentPipeState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool closed = false;
+    };
+
+    class SilentPipe final : public openport2::detail::BytePipe {
+    public:
+        explicit SilentPipe(std::shared_ptr<SilentPipeState> state) : state_(std::move(state)) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t>) override {
+            return openport2::Status::success();
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t>,
+            std::uint32_t timeout_ms) override {
+            std::unique_lock<std::mutex> lock(state_->mu);
+            if (state_->cv.wait_for(
+                    lock,
+                    std::chrono::milliseconds(timeout_ms),
+                    [this] { return state_->closed; })) {
+                return openport2::detail::PipeReadResult{
+                    openport2::detail::PipeReadStatus::Disconnected,
+                    0U,
+                    "closed"};
+            }
+            return openport2::detail::PipeReadResult{
+                openport2::detail::PipeReadStatus::Timeout,
+                0U,
+                {}};
+        }
+
+        void close() noexcept override {
+            {
+                std::lock_guard<std::mutex> lock(state_->mu);
+                state_->closed = true;
+            }
+            state_->cv.notify_all();
+        }
+
+    private:
+        std::shared_ptr<SilentPipeState> state_;
+    };
+
+    // 1. Cancel while blocked inside ati exits promptly and skips remaining candidates.
+    {
+        auto pipe_state = std::make_shared<SilentPipeState>();
+        std::vector<std::string> attempted;
+        openport2::detail::PlatformOpenHooks hooks;
+        hooks.probe = []() {
+            openport2::ProbeResult res;
+            res.summary = openport2::ProbeSummary::Ready;
+            res.endpoints.push_back(
+                openport2::Endpoint{"ep-1", "Silent 1", openport2::EndpointHealth::Ready, {}});
+            res.endpoints.push_back(
+                openport2::Endpoint{"ep-2", "Silent 2", openport2::EndpointHealth::Ready, {}});
+            return res;
+        };
+        hooks.open_pipe = [&](std::string_view id,
+                              std::unique_ptr<openport2::detail::BytePipe>& out_pipe,
+                              std::string& out_label) -> openport2::Status {
+            attempted.emplace_back(id);
+            out_pipe = std::make_unique<SilentPipe>(pipe_state);
+            out_label = std::string(id);
+            return openport2::Status::success();
+        };
+
+        std::atomic<bool> cancel{false};
+        std::thread canceller([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            cancel.store(true, std::memory_order_release);
+        });
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_hooks(500'000U, {}, hooks, dev, &cancel);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+        canceller.join();
+
+        CHECK(st.err == openport2::Err::Cancelled);
+        CHECK(dev == nullptr);
+        CHECK(attempted.size() == 1U);
+        CHECK(elapsed_ms < 200);
+        {
+            std::lock_guard<std::mutex> lock(pipe_state->mu);
+            CHECK(pipe_state->closed);
+        }
+    }
+
+    // 2. Pre-set cancel flag skips probing and opening entirely.
+    {
+        int probe_calls = 0;
+        int open_calls = 0;
+        openport2::detail::PlatformOpenHooks hooks;
+        hooks.probe = [&]() {
+            ++probe_calls;
+            return openport2::ProbeResult{};
+        };
+        hooks.open_pipe = [&](std::string_view,
+                              std::unique_ptr<openport2::detail::BytePipe>&,
+                              std::string&) -> openport2::Status {
+            ++open_calls;
+            return openport2::Status::failure(openport2::Err::NotFound, "unused");
+        };
+
+        std::atomic<bool> cancel{true};
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_hooks(500'000U, {}, hooks, dev, &cancel);
+        CHECK(st.err == openport2::Err::Cancelled);
+        CHECK(dev == nullptr);
+        CHECK(probe_calls == 0);
+        CHECK(open_calls == 0);
+    }
+}
+
+void test_auto_open_preserves_non_ready_guidance_when_ready_disappears() {
+    // Disappearing Ready endpoint + DriverBlocked + Busy -> DriverBlocked wins with its guidance.
+    {
+        openport2::detail::PlatformOpenHooks hooks;
+        hooks.probe = []() {
+            openport2::ProbeResult res;
+            res.summary = openport2::ProbeSummary::Ready;
+            res.endpoints.push_back(
+                openport2::Endpoint{"gone-ready", "COM5", openport2::EndpointHealth::Ready, {}});
+            res.endpoints.push_back(openport2::Endpoint{
+                "busy-ep", "Busy Ep", openport2::EndpointHealth::Busy, "Close other apps"});
+            res.endpoints.push_back(openport2::Endpoint{
+                "blocked-ep",
+                "OpenPort Direct",
+                openport2::EndpointHealth::DriverBlocked,
+                "Switch OpenPort 2.0 to WinUSB"});
+            return res;
+        };
+        hooks.open_pipe = [](std::string_view,
+                             std::unique_ptr<openport2::detail::BytePipe>&,
+                             std::string&) -> openport2::Status {
+            return openport2::Status::failure(openport2::Err::NotFound, "disappeared");
+        };
+
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_hooks(500'000U, {}, hooks, dev);
+        CHECK(st.err == openport2::Err::DriverBlocked);
+        CHECK(st.guidance == "Switch OpenPort 2.0 to WinUSB");
+        CHECK(dev == nullptr);
+    }
+
+    // Disappearing Ready endpoint + PermissionDenied + Busy -> PermissionDenied wins.
+    {
+        openport2::detail::PlatformOpenHooks hooks;
+        hooks.probe = []() {
+            openport2::ProbeResult res;
+            res.summary = openport2::ProbeSummary::Ready;
+            res.endpoints.push_back(
+                openport2::Endpoint{"gone-ready", "COM5", openport2::EndpointHealth::Ready, {}});
+            res.endpoints.push_back(openport2::Endpoint{
+                "busy-ep", "Busy Ep", openport2::EndpointHealth::Busy, "Close other apps"});
+            res.endpoints.push_back(openport2::Endpoint{
+                "perm-ep",
+                "Perm Ep",
+                openport2::EndpointHealth::PermissionDenied,
+                "Check udev/permissions"});
+            return res;
+        };
+        hooks.open_pipe = [](std::string_view,
+                             std::unique_ptr<openport2::detail::BytePipe>&,
+                             std::string&) -> openport2::Status {
+            return openport2::Status::failure(openport2::Err::NotFound, "disappeared");
+        };
+
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_hooks(500'000U, {}, hooks, dev);
+        CHECK(st.err == openport2::Err::PermissionDenied);
+        CHECK(st.guidance == "Check udev/permissions");
+        CHECK(dev == nullptr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1199,6 +1384,8 @@ int main() {
     test_read_can_after_close_returns_disconnected();
     test_ati_retries_once_on_transient_failure();
     test_auto_open_falls_back_across_ready_candidates();
+    test_open_cooperative_cancel_aborts_ati_and_skips_candidates();
+    test_auto_open_preserves_non_ready_guidance_when_ready_disappears();
 
     if (g_failures != 0) {
         std::cerr << "openport2_device_tests: " << g_failures << " failure(s)\n";
