@@ -995,6 +995,184 @@ void test_read_can_after_close_returns_disconnected() {
     CHECK(count == 0U);
 }
 
+void test_ati_retries_once_on_transient_failure() {
+    // 1. First ati drops reply (timeout), second ati succeeds.
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        fake->set_firmware_version("1.16.4769");
+        fake->set_drop_next_reply(true);
+
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_pipe(fake->make_pipe(), "Fake Retry", 500'000U, dev);
+        CHECK(st.ok());
+        if (dev) {
+            CHECK(dev->firmware_version() == "1.16.4769");
+            dev->close();
+        }
+    }
+
+    // 2. First ati receives transient unsequenced error ("are 7\r\n"), second ati succeeds.
+    {
+        class FirstAtiErrPipe final : public openport2::detail::BytePipe {
+        public:
+            FirstAtiErrPipe(
+                std::shared_ptr<openport2::test::FakeOpenPortDevice> fake,
+                std::unique_ptr<openport2::detail::BytePipe> inner)
+                : fake_(std::move(fake)), inner_(std::move(inner)) {}
+
+            openport2::Status write_all(std::span<const std::uint8_t> data) override {
+                const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+                if (text.find("ati") != std::string_view::npos && ati_count_++ == 0) {
+                    const std::string_view err_reply = "are 7\r\n";
+                    fake_->inject_raw_bytes(std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t*>(err_reply.data()),
+                        err_reply.size()));
+                    return openport2::Status::success();
+                }
+                return inner_->write_all(data);
+            }
+
+            openport2::detail::PipeReadResult read_some(
+                std::span<std::uint8_t> buffer,
+                std::uint32_t timeout_ms) override {
+                return inner_->read_some(buffer, timeout_ms);
+            }
+
+            void close() noexcept override { inner_->close(); }
+
+        private:
+            std::shared_ptr<openport2::test::FakeOpenPortDevice> fake_;
+            std::unique_ptr<openport2::detail::BytePipe> inner_;
+            int ati_count_ = 0;
+        };
+
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        fake->set_firmware_version("1.17.4877");
+        auto pipe = std::make_unique<FirstAtiErrPipe>(fake, fake->make_pipe());
+
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_pipe(std::move(pipe), "Fake Err Retry", 500'000U, dev);
+        CHECK(st.ok());
+        if (dev) {
+            CHECK(dev->firmware_version() == "1.17.4877");
+            dev->close();
+        }
+    }
+}
+
+void test_auto_open_falls_back_across_ready_candidates() {
+    // 1. First ready candidate fails pipe open (IoError), second fails handshake (Disconnected),
+    //    third succeeds -> auto-open skips the first two and opens the third.
+    {
+        auto bad_handshake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        bad_handshake->set_next_error(8); // Fail ata immediately after ati.
+
+        auto good = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        good->set_firmware_version("1.17.4877");
+
+        std::vector<std::string> attempted;
+        openport2::detail::PlatformOpenHooks hooks;
+        hooks.probe = []() {
+            openport2::ProbeResult res;
+            res.summary = openport2::ProbeSummary::Ready;
+            res.endpoints.push_back(openport2::Endpoint{
+                "blocked-ep", "Blocked", openport2::EndpointHealth::DriverBlocked, "blocked"});
+            res.endpoints.push_back(openport2::Endpoint{
+                "ep-1", "First Ready", openport2::EndpointHealth::Ready, {}});
+            res.endpoints.push_back(openport2::Endpoint{
+                "ep-2", "Second Ready", openport2::EndpointHealth::Ready, {}});
+            res.endpoints.push_back(openport2::Endpoint{
+                "ep-3", "Third Ready", openport2::EndpointHealth::Ready, {}});
+            return res;
+        };
+        hooks.open_pipe = [&](std::string_view id,
+                              std::unique_ptr<openport2::detail::BytePipe>& out_pipe,
+                              std::string& out_label) -> openport2::Status {
+            attempted.emplace_back(id);
+            if (id == "ep-1") {
+                return openport2::Status::failure(openport2::Err::IoError, "no bulk endpoints");
+            }
+            if (id == "ep-2") {
+                out_pipe = bad_handshake->make_pipe();
+                out_label = "Second Ready";
+                return openport2::Status::success();
+            }
+            if (id == "ep-3") {
+                out_pipe = good->make_pipe();
+                out_label = "Third Ready";
+                return openport2::Status::success();
+            }
+            return openport2::Status::failure(openport2::Err::NotFound, "unknown endpoint");
+        };
+
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_hooks(500'000U, {}, hooks, dev);
+        CHECK(st.ok());
+        CHECK(dev != nullptr);
+        CHECK(attempted.size() == 3U);
+        if (dev) {
+            CHECK(dev->label() == "Third Ready");
+            CHECK(dev->firmware_version() == "1.17.4877");
+            dev->close();
+        }
+    }
+
+    // 2. When all ready candidates fail, preserve a non-NotFound error over NotFound.
+    {
+        openport2::detail::PlatformOpenHooks hooks;
+        hooks.probe = []() {
+            openport2::ProbeResult res;
+            res.summary = openport2::ProbeSummary::Ready;
+            res.endpoints.push_back(openport2::Endpoint{
+                "gone-ep", "Gone", openport2::EndpointHealth::Ready, {}});
+            res.endpoints.push_back(openport2::Endpoint{
+                "busy-ep", "Busy", openport2::EndpointHealth::Ready, {}});
+            return res;
+        };
+        hooks.open_pipe = [](std::string_view id,
+                             std::unique_ptr<openport2::detail::BytePipe>&,
+                             std::string&) -> openport2::Status {
+            if (id == "gone-ep") {
+                return openport2::Status::failure(openport2::Err::NotFound, "disappeared");
+            }
+            return openport2::Status::failure(openport2::Err::Busy, "in use");
+        };
+
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_hooks(500'000U, {}, hooks, dev);
+        CHECK(!st.ok());
+        CHECK(st.err == openport2::Err::Busy);
+        CHECK(dev == nullptr);
+    }
+
+    // 3. When no ready candidates exist, return probe summary status with guidance.
+    {
+        openport2::detail::PlatformOpenHooks hooks;
+        hooks.probe = []() {
+            openport2::ProbeResult res;
+            res.summary = openport2::ProbeSummary::DriverBlocked;
+            res.guidance = "Uninstall openport.sys";
+            return res;
+        };
+        hooks.open_pipe = [](std::string_view,
+                             std::unique_ptr<openport2::detail::BytePipe>&,
+                             std::string&) -> openport2::Status {
+            return openport2::Status::failure(openport2::Err::NotFound, "should not be called");
+        };
+
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_hooks(500'000U, {}, hooks, dev);
+        CHECK(st.err == openport2::Err::DriverBlocked);
+        CHECK(st.guidance == "Uninstall openport.sys");
+        CHECK(dev == nullptr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1019,6 +1197,8 @@ int main() {
     test_rxframe_payload_clamps_dlc();
     test_noexcept_and_reader_thread_exception_safety();
     test_read_can_after_close_returns_disconnected();
+    test_ati_retries_once_on_transient_failure();
+    test_auto_open_falls_back_across_ready_candidates();
 
     if (g_failures != 0) {
         std::cerr << "openport2_device_tests: " << g_failures << " failure(s)\n";

@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -25,6 +26,7 @@ using win32::format_win32_error;
 using win32::is_disconnect_error;
 using win32::map_open_error;
 using win32_test::kDirectMaxWriteChunk;
+using win32_test::kDirectReadBufferBytes;
 using win32_test::kDriverWriteTimeoutMs;
 using win32_test::kSerialMaxWriteChunk;
 using win32_test::kWriteTimeoutMs;
@@ -215,6 +217,10 @@ public:
             return PipeReadResult{PipeReadStatus::Disconnected, 0U, "OpenPort 2.0 handle is closed"};
         }
 
+        if (!is_serial_) {
+            return read_some_direct_locked(io.handle(), buffer, timeout_ms);
+        }
+
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         const DWORD read_len = static_cast<DWORD>(
@@ -329,7 +335,7 @@ public:
             }
 
             // On usbser.sys, ReadTotalTimeoutConstant causes zero-byte completions on idle ticks.
-            if (!is_serial_ || timeout_ms == 0U || std::chrono::steady_clock::now() >= deadline) {
+            if (timeout_ms == 0U || std::chrono::steady_clock::now() >= deadline) {
                 return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
             }
             if (closed_.load(std::memory_order_acquire)) {
@@ -339,19 +345,195 @@ public:
     }
 
     void close() noexcept override {
-        std::unique_lock<std::mutex> lock(handle_mutex_);
-        closed_.store(true, std::memory_order_release);
-        if (cancel_event_.valid()) {
-            SetEvent(cancel_event_.handle);
+        {
+            std::unique_lock<std::mutex> lock(handle_mutex_);
+            closed_.store(true, std::memory_order_release);
+            if (cancel_event_.valid()) {
+                SetEvent(cancel_event_.handle);
+            }
+            if (handle_.valid()) {
+                ops_.cancel_io_ex(handle_.handle, nullptr);
+            }
+            io_done_cv_.wait(lock, [this] { return active_ops_ == 0U; });
         }
-        if (handle_.valid()) {
-            ops_.cancel_io_ex(handle_.handle, nullptr);
+        // No new IoGuard can become active once closed_ is set and active_ops_ == 0.
+        // Cancel and drain any persistent direct-mode ReadFile IRP before closing handle_.
+        {
+            const std::lock_guard<std::mutex> read_lock(read_op_mutex_);
+            const std::lock_guard<std::mutex> handle_lock(handle_mutex_);
+            if (rx_pending_ && handle_.valid()) {
+                ops_.cancel_io_ex(handle_.handle, &rx_ov_);
+                DWORD drained = 0U;
+                ops_.get_overlapped_result(handle_.handle, &rx_ov_, &drained, TRUE);
+                rx_pending_ = false;
+            }
+            rx_offset_ = 0U;
+            rx_len_ = 0U;
+            handle_.reset();
         }
-        io_done_cv_.wait(lock, [this] { return active_ops_ == 0U; });
-        handle_.reset();
     }
 
 private:
+    [[nodiscard]] PipeReadResult deliver_direct_bytes_locked(
+        std::span<std::uint8_t> dst,
+        std::size_t received) noexcept {
+        const std::size_t got = std::min(received, rx_buf_.size());
+        const std::size_t copied = std::min(dst.size(), got);
+        if (copied > 0U) {
+            std::memcpy(dst.data(), rx_buf_.data(), copied);
+        }
+        if (copied < got) {
+            rx_offset_ = copied;
+            rx_len_ = got;
+        } else {
+            rx_offset_ = 0U;
+            rx_len_ = 0U;
+        }
+        return PipeReadResult{PipeReadStatus::Ok, copied, {}};
+    }
+
+    // Keep one ReadFile IRP continuously armed on openport.sys instead of calling CancelIoEx
+    // on every idle poll tick, matching how Tactrix's op20pt32.dll drives the kernel driver.
+    [[nodiscard]] PipeReadResult read_some_direct_locked(
+        HANDLE handle,
+        std::span<std::uint8_t> buffer,
+        std::uint32_t timeout_ms) {
+        if (rx_offset_ < rx_len_) {
+            const std::size_t avail = rx_len_ - rx_offset_;
+            const std::size_t copied = std::min(buffer.size(), avail);
+            std::memcpy(buffer.data(), rx_buf_.data() + rx_offset_, copied);
+            rx_offset_ += copied;
+            if (rx_offset_ >= rx_len_) {
+                rx_offset_ = 0U;
+                rx_len_ = 0U;
+            }
+            return PipeReadResult{PipeReadStatus::Ok, copied, {}};
+        }
+
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+        for (;;) {
+            if (closed_.load(std::memory_order_acquire)) {
+                return PipeReadResult{PipeReadStatus::Disconnected, 0U, "OpenPort 2.0 closed"};
+            }
+            const auto now = std::chrono::steady_clock::now();
+            DWORD remaining_ms = 0U;
+            bool clamped = false;
+            if (timeout_ms > 0U) {
+                if (now >= deadline) {
+                    return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                }
+                const auto rem =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                clamped = rem > static_cast<std::int64_t>(INFINITE - 1U);
+                remaining_ms = win32_test::clamp_win32_wait_timeout_ms(rem);
+            }
+
+            if (!rx_pending_) {
+                ResetEvent(read_event_.handle);
+                rx_ov_ = OVERLAPPED{};
+                rx_ov_.hEvent = read_event_.handle;
+
+                DWORD bytes_read = 0U;
+                const BOOL ok = ops_.read_file(
+                    handle,
+                    rx_buf_.data(),
+                    static_cast<DWORD>(rx_buf_.size()),
+                    &bytes_read,
+                    &rx_ov_);
+
+                if (ok != FALSE) {
+                    if (bytes_read > 0U) {
+                        return deliver_direct_bytes_locked(buffer, static_cast<std::size_t>(bytes_read));
+                    }
+                    return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                }
+
+                const DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    if (is_disconnect_error(err)) {
+                        return PipeReadResult{
+                            PipeReadStatus::Disconnected,
+                            0U,
+                            format_win32_error("OpenPort 2.0 read disconnected", err)};
+                    }
+                    return PipeReadResult{
+                        PipeReadStatus::IoError,
+                        0U,
+                        format_win32_error("OpenPort 2.0 read failed", err)};
+                }
+                rx_pending_ = true;
+            }
+
+            const std::array<HANDLE, 2> waits = {cancel_event_.handle, read_event_.handle};
+            const DWORD wait_rc =
+                ops_.wait_for_multiple_objects(2U, waits.data(), FALSE, remaining_ms);
+            if (wait_rc == WAIT_OBJECT_0) {
+                ops_.cancel_io_ex(handle, &rx_ov_);
+                DWORD drained = 0U;
+                ops_.get_overlapped_result(handle, &rx_ov_, &drained, TRUE);
+                rx_pending_ = false;
+                return PipeReadResult{
+                    PipeReadStatus::Disconnected,
+                    0U,
+                    "OpenPort 2.0 closed"};
+            }
+            if (wait_rc == WAIT_TIMEOUT) {
+                if (clamped && std::chrono::steady_clock::now() < deadline) {
+                    continue;
+                }
+                return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+            }
+            if (wait_rc != WAIT_OBJECT_0 + 1U) {
+                const DWORD wait_err = GetLastError();
+                ops_.cancel_io_ex(handle, &rx_ov_);
+                DWORD drained = 0U;
+                ops_.get_overlapped_result(handle, &rx_ov_, &drained, TRUE);
+                rx_pending_ = false;
+                return PipeReadResult{
+                    PipeReadStatus::IoError,
+                    0U,
+                    format_win32_error("OpenPort 2.0 read wait failed", wait_err)};
+            }
+
+            DWORD bytes_read = 0U;
+            const BOOL ov_ok = ops_.get_overlapped_result(handle, &rx_ov_, &bytes_read, FALSE);
+            if (ov_ok == FALSE) {
+                const DWORD ov_err = GetLastError();
+                if (ov_err == ERROR_IO_INCOMPLETE) {
+                    if (timeout_ms == 0U || std::chrono::steady_clock::now() >= deadline) {
+                        return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                    }
+                    continue;
+                }
+                rx_pending_ = false;
+                if (ov_err == ERROR_OPERATION_ABORTED &&
+                    closed_.load(std::memory_order_acquire)) {
+                    return PipeReadResult{
+                        PipeReadStatus::Disconnected,
+                        0U,
+                        "OpenPort 2.0 closed"};
+                }
+                if (is_disconnect_error(ov_err)) {
+                    return PipeReadResult{
+                        PipeReadStatus::Disconnected,
+                        0U,
+                        format_win32_error("OpenPort 2.0 read disconnected", ov_err)};
+                }
+                return PipeReadResult{
+                    PipeReadStatus::IoError,
+                    0U,
+                    format_win32_error("OpenPort 2.0 overlapped read failed", ov_err)};
+            }
+
+            rx_pending_ = false;
+            if (bytes_read > 0U) {
+                return deliver_direct_bytes_locked(buffer, static_cast<std::size_t>(bytes_read));
+            }
+            return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+        }
+    }
     class IoGuard {
     public:
         explicit IoGuard(WinOverlappedFilePipe& owner) : owner_(owner) {
@@ -397,6 +579,11 @@ private:
     std::size_t max_write_chunk_ = kDirectMaxWriteChunk;
     bool is_serial_ = false;
     WinFileIoOps ops_;
+    std::array<std::uint8_t, kDirectReadBufferBytes> rx_buf_{};
+    std::size_t rx_offset_ = 0U;
+    std::size_t rx_len_ = 0U;
+    OVERLAPPED rx_ov_{};
+    bool rx_pending_ = false;
 };
 
 } // namespace
@@ -408,13 +595,15 @@ Status open_overlapped_pipe(
     std::string_view label,
     bool is_serial,
     std::unique_ptr<BytePipe>& out_pipe) {
+    const DWORD flags =
+        is_serial ? (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED) : FILE_FLAG_OVERLAPPED;
     ScopedHandle file(CreateFileW(
         open_path.c_str(),
         GENERIC_READ | GENERIC_WRITE,
         0U,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+        flags,
         nullptr));
     if (!file.valid()) {
         return map_open_error(GetLastError(), label);

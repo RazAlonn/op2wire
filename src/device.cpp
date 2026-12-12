@@ -21,6 +21,7 @@ namespace openport2 {
 namespace {
 
 constexpr std::uint32_t kReaderPollMs = 50U;
+constexpr std::uint32_t kIdentifyFirstTimeoutMs = 500U;
 constexpr std::uint32_t kDefaultCmdTimeoutMs = 1000U;
 constexpr std::uint32_t kCloseCmdTimeoutMs = 150U;
 constexpr std::uint32_t kTxReplyMarginMs = 200U;
@@ -372,21 +373,51 @@ struct Device::Impl {
         start_reader();
 
         // 1. Identify firmware version: \r\n\r\nati\r\n -> ari main code version : <ver>
+        // Retry once on transient timeout/protocol/unsequenced error to tolerate stale
+        // cable buffer state or wake-up lag on older OpenPort 2.0 firmware.
         {
+            constexpr std::array<std::uint32_t, 2> kAttemptTimeouts = {
+                kIdentifyFirstTimeoutMs,
+                kDefaultCmdTimeoutMs};
             std::lock_guard<std::mutex> cmd_lock(cmd_mutex_);
             const std::vector<std::uint8_t> cmd = wire::build_identify();
-            wire::WireReply reply;
-            const Status st = transact_with_cmd_lock(cmd, true, 0U, kDefaultCmdTimeoutMs, reply);
-            if (!st.ok()) {
-                return st;
+            Status last_err = Status::success();
+            bool identified = false;
+            for (std::size_t attempt = 0U; attempt < kAttemptTimeouts.size(); ++attempt) {
+                const bool has_retry = (attempt + 1U) < kAttemptTimeouts.size();
+                wire::WireReply reply;
+                const Status st =
+                    transact_with_cmd_lock(cmd, true, 0U, kAttemptTimeouts[attempt], reply);
+                if (!st.ok()) {
+                    last_err = st;
+                    if (st.err == Err::Timeout && has_retry) {
+                        continue;
+                    }
+                    return st;
+                }
+                if (reply.kind == wire::ReplyKind::Error) {
+                    last_err = map_device_error(reply.error_code);
+                    if (last_err.err != Err::Disconnected && last_err.err != Err::Busy &&
+                        has_retry) {
+                        continue;
+                    }
+                    return last_err;
+                }
+                if (reply.kind != wire::ReplyKind::Version) {
+                    last_err =
+                        Status::failure(Err::ProtocolError, "Unexpected reply to OpenPort 2.0 ati");
+                    if (has_retry) {
+                        continue;
+                    }
+                    return last_err;
+                }
+                firmware_version_ = std::move(reply.text);
+                identified = true;
+                break;
             }
-            if (reply.kind == wire::ReplyKind::Error) {
-                return map_device_error(reply.error_code);
+            if (!identified) {
+                return last_err;
             }
-            if (reply.kind != wire::ReplyKind::Version) {
-                return Status::failure(Err::ProtocolError, "Unexpected reply to OpenPort 2.0 ati");
-            }
-            firmware_version_ = std::move(reply.text);
         }
 
         // 2. Reset any lingering channels: ata <seq>
@@ -561,6 +592,104 @@ Status open_with_pipe(
     return Status::success();
 }
 
+Status open_with_hooks(
+    std::uint32_t can_bitrate,
+    std::string_view endpoint_id,
+    const PlatformOpenHooks& hooks,
+    std::unique_ptr<Device>& out_device) {
+    out_device.reset();
+    if (can_bitrate == 0U) {
+        return Status::failure(Err::InvalidArgument, "CAN bitrate must be greater than zero");
+    }
+    if (!hooks.open_pipe) {
+        return Status::failure(Err::IoError, "OpenPort 2.0 platform opener is not configured");
+    }
+
+    if (!endpoint_id.empty()) {
+        std::unique_ptr<BytePipe> pipe;
+        std::string label;
+        const Status st = hooks.open_pipe(endpoint_id, pipe, label);
+        if (!st.ok()) {
+            return st;
+        }
+        return open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device);
+    }
+
+    if (!hooks.probe) {
+        std::unique_ptr<BytePipe> pipe;
+        std::string label;
+        const Status st = hooks.open_pipe({}, pipe, label);
+        if (!st.ok()) {
+            return st;
+        }
+        return open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device);
+    }
+
+    const ProbeResult probed = hooks.probe();
+    bool tried_ready = false;
+    std::optional<Status> best_failure;
+    auto record_failure = [&](Status st) {
+        if (!best_failure.has_value() ||
+            (best_failure->err == Err::NotFound && st.err != Err::NotFound)) {
+            best_failure = std::move(st);
+        }
+    };
+
+    for (const Endpoint& ep : probed.endpoints) {
+        if (ep.health != EndpointHealth::Ready) {
+            continue;
+        }
+        tried_ready = true;
+        std::unique_ptr<BytePipe> pipe;
+        std::string label;
+        const Status pst = hooks.open_pipe(ep.id, pipe, label);
+        if (!pst.ok()) {
+            record_failure(pst);
+            continue;
+        }
+        if (label.empty()) {
+            label = ep.label;
+        }
+        const Status ost = open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out_device);
+        if (ost.ok()) {
+            return Status::success();
+        }
+        record_failure(ost);
+    }
+
+    if (tried_ready && best_failure.has_value()) {
+        return std::move(*best_failure);
+    }
+
+    switch (probed.summary) {
+    case ProbeSummary::DriverBlocked:
+        return Status::failure(
+            Err::DriverBlocked,
+            "OpenPort 2.0 driver is blocked by Windows",
+            probed.guidance);
+    case ProbeSummary::PermissionDenied:
+        return Status::failure(
+            Err::PermissionDenied,
+            "Permission denied opening OpenPort 2.0",
+            probed.guidance);
+    case ProbeSummary::Busy:
+        return Status::failure(
+            Err::Busy,
+            "OpenPort 2.0 is in use by another application",
+            probed.guidance);
+    case ProbeSummary::Ready:
+    case ProbeSummary::NotFound:
+        return Status::failure(
+            Err::NotFound,
+            "No OpenPort 2.0 device found",
+            probed.guidance.empty() ? "Connect an OpenPort 2.0 cable over USB." : probed.guidance);
+    }
+    return Status::failure(
+        Err::NotFound,
+        "No OpenPort 2.0 device found",
+        "Connect an OpenPort 2.0 cable over USB.");
+}
+
 } // namespace detail
 
 Device::Device(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -573,18 +702,13 @@ Status Device::open(
     std::unique_ptr<Device>& out,
     std::uint32_t can_bitrate,
     std::string_view endpoint_id) {
-    out.reset();
-    if (can_bitrate == 0U) {
-        return Status::failure(Err::InvalidArgument, "CAN bitrate must be greater than zero");
-    }
-
-    std::unique_ptr<detail::BytePipe> pipe;
-    std::string label;
-    const Status st = detail::platform_open_pipe(endpoint_id, pipe, label);
-    if (!st.ok()) {
-        return st;
-    }
-    return detail::open_with_pipe(std::move(pipe), std::move(label), can_bitrate, out);
+    const detail::PlatformOpenHooks hooks{
+        []() { return detail::platform_probe(); },
+        [](std::string_view id, std::unique_ptr<detail::BytePipe>& pipe, std::string& label) {
+            return detail::platform_open_pipe(id, pipe, label);
+        },
+    };
+    return detail::open_with_hooks(can_bitrate, endpoint_id, hooks, out);
 }
 
 Status Device::add_pass_filter(

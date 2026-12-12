@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -46,5 +47,16 @@ protected:
     std::string_view endpoint_id,
     std::unique_ptr<BytePipe>& out_pipe,
     std::string& out_label);
+
+struct PlatformOpenHooks {
+    std::function<ProbeResult()> probe;
+    std::function<Status(std::string_view, std::unique_ptr<BytePipe>&, std::string&)> open_pipe;
+};
+
+[[nodiscard]] Status open_with_hooks(
+    std::uint32_t can_bitrate,
+    std::string_view endpoint_id,
+    const PlatformOpenHooks& hooks,
+    std::unique_ptr<Device>& out_device);
 
 } // namespace openport2::detail

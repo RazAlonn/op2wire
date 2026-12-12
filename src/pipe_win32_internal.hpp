@@ -24,6 +24,7 @@
 namespace openport2::detail::win32_test {
 
 inline constexpr std::size_t kDirectMaxWriteChunk = 256U;
+inline constexpr std::size_t kDirectReadBufferBytes = 8192U;
 inline constexpr std::size_t kSerialMaxWriteChunk = 4096U;
 inline constexpr DWORD kWriteTimeoutMs = 2000U;
 inline constexpr DWORD kDriverWriteTimeoutMs = kWriteTimeoutMs + 500U;

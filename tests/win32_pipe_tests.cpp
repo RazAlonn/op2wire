@@ -1679,6 +1679,109 @@ void test_audit_09_read_some_clamps_buffer_size_above_maxdword() {
     ops.wait_for_multiple_objects = &mock_wait_for_multiple_objects;
     ops.cancel_io_ex = &mock_cancel_io_ex;
 
+    // Serial mode clamps caller buffer directly to DWORD::max().
+    {
+        HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(dummy_handle != nullptr);
+        auto pipe = w32::make_overlapped_file_pipe(
+            dummy_handle,
+            w32::kSerialMaxWriteChunk,
+            true,
+            ops);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::uint8_t dummy_byte = 0U;
+            const std::size_t huge_size =
+                static_cast<std::size_t>(std::numeric_limits<DWORD>::max()) + 1U;
+            const auto res = pipe->read_some(std::span<std::uint8_t>(&dummy_byte, huge_size), 10U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+            CHECK(g_observed_read_len == std::numeric_limits<DWORD>::max());
+            pipe->close();
+        }
+    }
+
+    // Direct mode reads into its fixed internal buffer (kDirectReadBufferBytes).
+    {
+        g_observed_read_len = 0U;
+        HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(dummy_handle != nullptr);
+        auto pipe = w32::make_overlapped_file_pipe(
+            dummy_handle,
+            w32::kDirectMaxWriteChunk,
+            false,
+            ops);
+        CHECK(pipe != nullptr);
+        if (pipe) {
+            std::uint8_t dummy_byte = 0U;
+            const std::size_t huge_size =
+                static_cast<std::size_t>(std::numeric_limits<DWORD>::max()) + 1U;
+            const auto res = pipe->read_some(std::span<std::uint8_t>(&dummy_byte, huge_size), 10U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+            CHECK(g_observed_read_len == static_cast<DWORD>(w32::kDirectReadBufferBytes));
+            pipe->close();
+        }
+    }
+}
+
+void test_direct_read_keeps_irp_armed_across_timeouts_and_drains_on_close() {
+    struct DirectReadMock {
+        int read_submits = 0;
+        int cancel_calls = 0;
+        int wait_calls = 0;
+        int ov_drain_calls = 0;
+        LPVOID armed_buf = nullptr;
+        LPOVERLAPPED armed_ov = nullptr;
+        bool ready_to_deliver = false;
+        std::string payload;
+    };
+    static DirectReadMock* g_direct_mock = nullptr;
+
+    DirectReadMock mock;
+    g_direct_mock = &mock;
+
+    w32::WinFileIoOps ops{};
+    ops.write_file = &mock_write_file;
+    ops.read_file = [](HANDLE, LPVOID buf, DWORD, LPDWORD, LPOVERLAPPED ov) -> BOOL {
+        ++g_direct_mock->read_submits;
+        g_direct_mock->armed_buf = buf;
+        g_direct_mock->armed_ov = ov;
+        SetLastError(ERROR_IO_PENDING);
+        return FALSE;
+    };
+    ops.wait_for_multiple_objects = [](DWORD, const HANDLE*, BOOL, DWORD) -> DWORD {
+        ++g_direct_mock->wait_calls;
+        if (!g_direct_mock->ready_to_deliver) {
+            return WAIT_TIMEOUT;
+        }
+        return WAIT_OBJECT_0 + 1U;
+    };
+    ops.cancel_io_ex = [](HANDLE, LPOVERLAPPED) -> BOOL {
+        ++g_direct_mock->cancel_calls;
+        return TRUE;
+    };
+    ops.get_overlapped_result = [](HANDLE, LPOVERLAPPED ov, LPDWORD transferred, BOOL wait) -> BOOL {
+        if (wait != FALSE) {
+            ++g_direct_mock->ov_drain_calls;
+            if (transferred != nullptr) {
+                *transferred = 0U;
+            }
+            SetLastError(ERROR_OPERATION_ABORTED);
+            return FALSE;
+        }
+        if (ov == g_direct_mock->armed_ov && g_direct_mock->ready_to_deliver) {
+            const std::size_t n = g_direct_mock->payload.size();
+            if (n > 0U && g_direct_mock->armed_buf != nullptr) {
+                std::memcpy(g_direct_mock->armed_buf, g_direct_mock->payload.data(), n);
+            }
+            if (transferred != nullptr) {
+                *transferred = static_cast<DWORD>(n);
+            }
+            return TRUE;
+        }
+        SetLastError(ERROR_IO_INCOMPLETE);
+        return FALSE;
+    };
+
     HANDLE dummy_handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     CHECK(dummy_handle != nullptr);
     auto pipe = w32::make_overlapped_file_pipe(
@@ -1687,16 +1790,45 @@ void test_audit_09_read_some_clamps_buffer_size_above_maxdword() {
         false,
         ops);
     CHECK(pipe != nullptr);
-    if (!pipe) {
-        return;
-    }
+    if (pipe) {
+        std::array<std::uint8_t, 4> small_buf{};
 
-    std::uint8_t dummy_byte = 0U;
-    const std::size_t huge_size = static_cast<std::size_t>(std::numeric_limits<DWORD>::max()) + 1U;
-    const auto res = pipe->read_some(std::span<std::uint8_t>(&dummy_byte, huge_size), 10U);
-    CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
-    CHECK(g_observed_read_len == std::numeric_limits<DWORD>::max());
-    pipe->close();
+        // Three consecutive idle timeouts must keep the same IRP armed with zero CancelIoEx calls.
+        for (int i = 0; i < 3; ++i) {
+            const auto res = pipe->read_some(small_buf, 10U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+        }
+        CHECK(mock.read_submits == 1);
+        CHECK(mock.cancel_calls == 0);
+        CHECK(mock.wait_calls == 3);
+
+        // When data arrives larger than small_buf (10 bytes > 4 bytes), overflow is buffered cleanly.
+        mock.payload = "0123456789";
+        mock.ready_to_deliver = true;
+
+        std::string collected;
+        while (collected.size() < mock.payload.size()) {
+            const auto res = pipe->read_some(small_buf, 10U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+            for (std::size_t i = 0U; i < res.bytes_read; ++i) {
+                collected.push_back(static_cast<char>(small_buf[i]));
+            }
+        }
+        CHECK(collected == "0123456789");
+        CHECK(mock.read_submits == 1);
+        CHECK(mock.cancel_calls == 0);
+
+        // Next idle poll arms a second ReadFile IRP; close() must cancel and drain it cleanly.
+        mock.ready_to_deliver = false;
+        CHECK(pipe->read_some(small_buf, 10U).status == openport2::detail::PipeReadStatus::Timeout);
+        CHECK(mock.read_submits == 2);
+        CHECK(mock.cancel_calls == 0);
+
+        pipe->close();
+        CHECK(mock.cancel_calls >= 1);
+        CHECK(mock.ov_drain_calls == 1);
+    }
+    g_direct_mock = nullptr;
 }
 
 void test_audit_10_discovery_helpers_code48_instid_and_detail_path() {
@@ -1812,6 +1944,7 @@ int main(int argc, char** argv) {
     test_audit_07_scoped_handle_self_reset();
     test_audit_08_winusb_api_reload_and_unload_cleanup();
     test_audit_09_read_some_clamps_buffer_size_above_maxdword();
+    test_direct_read_keeps_irp_armed_across_timeouts_and_drains_on_close();
     test_audit_10_discovery_helpers_code48_instid_and_detail_path();
     test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup();
 

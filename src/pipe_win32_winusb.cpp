@@ -699,7 +699,7 @@ Status open_winusb_pipe(
     ScopedHandle dev_handle(CreateFileW(
         open_path.c_str(),
         GENERIC_READ | GENERIC_WRITE,
-        0U,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
