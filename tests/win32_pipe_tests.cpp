@@ -1833,13 +1833,18 @@ void test_direct_read_keeps_irp_armed_across_timeouts_and_drains_on_close() {
 }
 
 void test_audit_10_discovery_helpers_code48_instid_and_detail_path() {
-    // Code 39, Code 48 (CM_PROB_DRIVER_BLOCKED), Code 52 -> blocked
+    // Code 1, 10, 19, 28, 39, 48 (CM_PROB_DRIVER_BLOCKED), 52 -> DriverBlocked
+    CHECK(w32::is_blocked_driver_problem(1U));
+    CHECK(w32::is_blocked_driver_problem(10U));
+    CHECK(w32::is_blocked_driver_problem(19U));
+    CHECK(w32::is_blocked_driver_problem(28U));
     CHECK(w32::is_blocked_driver_problem(39U));
     CHECK(w32::is_blocked_driver_problem(48U));
     CHECK(w32::is_blocked_driver_problem(52U));
     CHECK(!w32::is_blocked_driver_problem(0U));
-    CHECK(!w32::is_blocked_driver_problem(10U));
-    CHECK(!w32::is_blocked_driver_problem(28U));
+    CHECK(!w32::is_blocked_driver_problem(22U));
+    CHECK(!w32::is_blocked_driver_problem(43U));
+    CHECK(!w32::is_blocked_driver_problem(45U));
 
     // Empty instance IDs must never match
     CHECK(!w32::devnode_instance_ids_match("", ""));
@@ -3003,6 +3008,56 @@ void test_remediation_24_create_overlapped_events_preserves_first_error() {
     g_ev_mock = nullptr;
 }
 
+void test_driver_problem_classification_labels_and_guidance() {
+    constexpr std::array<ULONG, 7> kBlockedCodes = {39U, 48U, 52U, 19U, 28U, 1U, 10U};
+    for (const ULONG code : kBlockedCodes) {
+        CHECK(w32::is_blocked_driver_problem(code));
+    }
+
+    constexpr std::array<ULONG, 4> kNonBlockedCodes = {0U, 22U, 43U, 45U};
+    for (const ULONG code : kNonBlockedCodes) {
+        CHECK(!w32::is_blocked_driver_problem(code));
+    }
+
+    // Per-code labels
+    CHECK(w32::format_driver_problem_label(39U) == "OpenPort 2.0 (Driver Blocked, Code 39)");
+    CHECK(w32::format_driver_problem_label(48U) == "OpenPort 2.0 (Driver Blocked, Code 48)");
+    CHECK(w32::format_driver_problem_label(52U) == "OpenPort 2.0 (Driver Blocked, Code 52)");
+    CHECK(w32::format_driver_problem_label(28U) == "OpenPort 2.0 (Driver Missing, Code 28)");
+    CHECK(w32::format_driver_problem_label(1U) == "OpenPort 2.0 (Driver Not Configured, Code 1)");
+    CHECK(w32::format_driver_problem_label(19U) == "OpenPort 2.0 (Driver Registry Error, Code 19)");
+    CHECK(w32::format_driver_problem_label(10U) == "OpenPort 2.0 (Driver Error, Code 10)");
+    CHECK(w32::format_driver_problem_label(43U) == "OpenPort 2.0 (Driver Error, Code 43)");
+
+    // Per-code guidance: recommends openport-winusb (Microsoft-signed WinUSB, Win11 Memory
+    // Integrity compatible) and does not advise deleting openport.sys in Device Manager.
+    for (const ULONG code : kBlockedCodes) {
+        const std::string guidance = w32::format_driver_problem_guidance(code);
+        const std::string expected_code = "Code " + std::to_string(code);
+        CHECK(guidance.find(expected_code) != std::string::npos);
+        CHECK(guidance.find("openport-winusb") != std::string::npos);
+        CHECK(guidance.find("Microsoft-signed WinUSB") != std::string::npos);
+        CHECK(guidance.find("Memory Integrity") != std::string::npos);
+        CHECK(guidance.find("openport.sys") == std::string::npos);
+        CHECK(guidance.find("Device Manager") == std::string::npos);
+        CHECK(guidance.find("inbox USB serial") == std::string::npos);
+        CHECK(guidance.find("Uninstall") == std::string::npos);
+    }
+
+    CHECK(w32::format_driver_problem_guidance(39U).find("blocked") != std::string::npos);
+    CHECK(w32::format_driver_problem_guidance(48U).find("blocked") != std::string::npos);
+    CHECK(w32::format_driver_problem_guidance(52U).find("blocked") != std::string::npos);
+    CHECK(w32::format_driver_problem_guidance(28U).find("No driver is installed") !=
+          std::string::npos);
+    CHECK(w32::format_driver_problem_guidance(1U).find("not configured") != std::string::npos);
+    CHECK(w32::format_driver_problem_guidance(19U).find("registry error") != std::string::npos);
+    CHECK(w32::format_driver_problem_guidance(10U).find("failed to start") != std::string::npos);
+
+    const std::string fallback_guidance = w32::format_driver_problem_guidance(43U);
+    CHECK(fallback_guidance.find("Code 43") != std::string::npos);
+    CHECK(fallback_guidance.find("openport-winusb") != std::string::npos);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3045,6 +3100,7 @@ int main(int argc, char** argv) {
     test_remediation_22_error_no_such_device_maps_to_not_found();
     test_remediation_23_read_recomputes_wait_budget_after_slow_submit();
     test_remediation_24_create_overlapped_events_preserves_first_error();
+    test_driver_problem_classification_labels_and_guidance();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " win32 pipe test failure(s)\n";

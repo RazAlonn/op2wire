@@ -37,9 +37,13 @@ constexpr GUID kComPortInterfaceGuid{
     0x11D0U,
     {0x9CU, 0xE4U, 0x08U, 0x00U, 0x3EU, 0x30U, 0x1FU, 0x73U}};
 
-constexpr ULONG kProbDriverFailedLoad = 39U;
-constexpr ULONG kProbDriverBlocked = 48U;
-constexpr ULONG kProbUnsignedDriver = 52U;
+constexpr ULONG kProbNotConfigured = 1U;     // CM_PROB_NOT_CONFIGURED (Code 1)
+constexpr ULONG kProbFailedStart = 10U;      // CM_PROB_FAILED_START (Code 10)
+constexpr ULONG kProbRegistry = 19U;         // CM_PROB_REGISTRY (Code 19)
+constexpr ULONG kProbFailedInstall = 28U;    // CM_PROB_FAILED_INSTALL (Code 28)
+constexpr ULONG kProbDriverFailedLoad = 39U; // CM_PROB_DRIVER_FAILED_LOAD (Code 39)
+constexpr ULONG kProbDriverBlocked = 48U;    // CM_PROB_DRIVER_BLOCKED (Code 48)
+constexpr ULONG kProbUnsignedDriver = 52U;   // CM_PROB_UNSIGNED_DRIVER (Code 52)
 
 struct ScopedDevInfo {
     HDEVINFO info = win32::invalid_handle();
@@ -458,7 +462,7 @@ struct WinCandidate {
     }
 
     // 3. Scan present USB devnodes for VID_0403&PID_CC4D|CC4C to catch:
-    //    (a) Win11 Code 39 / Code 52 blocked openport.sys driver
+    //    (a) Broken, missing, or blocked driver states (Codes 1, 10, 19, 28, 39, 48, 52)
     //    (b) Zadig-bound WinUSB devices using a custom DeviceInterfaceGUID
     {
         const ScopedDevInfo dev_info(SetupDiGetClassDevsW(
@@ -482,6 +486,10 @@ struct WinCandidate {
                     continue;
                 }
 
+                if (!inst_id.empty() && seen_instances.contains(to_lower_ascii(inst_id))) {
+                    continue;
+                }
+
                 ULONG status = 0U;
                 ULONG problem = 0U;
                 if (CM_Get_DevNode_Status(&status, &problem, dev_data.DevInst, 0U) == CR_SUCCESS &&
@@ -494,17 +502,14 @@ struct WinCandidate {
                             ? to_lower_ascii(inst_id)
                             : ("devinst-" + std::to_string(dev_data.DevInst));
                     cand.id = "win-blocked:" + blocked_key;
-                    cand.label = "OpenPort 2.0 (Driver Blocked, Code " +
-                                 std::to_string(problem) + ")";
+                    cand.label = win32_test::format_driver_problem_label(problem);
                     cand.health = EndpointHealth::DriverBlocked;
-                    cand.guidance =
-                        "Uninstall legacy openport.sys in Device Manager to use inbox USB serial, "
-                        "or install openport-winusb.";
+                    cand.guidance = win32_test::format_driver_problem_guidance(problem);
                     add_candidate(std::move(cand), inst_id);
                     continue;
                 }
 
-                if (inst_id.empty() || seen_instances.contains(to_lower_ascii(inst_id))) {
+                if (inst_id.empty()) {
                     continue;
                 }
 
@@ -776,8 +781,65 @@ std::vector<GUID> parse_reg_multi_sz_guids(std::span<const wchar_t> buf) {
 }
 
 bool is_blocked_driver_problem(ULONG problem) noexcept {
-    return problem == kProbDriverFailedLoad || problem == kProbDriverBlocked ||
-           problem == kProbUnsignedDriver;
+    switch (problem) {
+    case kProbNotConfigured:
+    case kProbFailedStart:
+    case kProbRegistry:
+    case kProbFailedInstall:
+    case kProbDriverFailedLoad:
+    case kProbDriverBlocked:
+    case kProbUnsignedDriver:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string format_driver_problem_label(ULONG problem) {
+    const std::string code_str = std::to_string(problem);
+    switch (problem) {
+    case kProbDriverFailedLoad:
+    case kProbDriverBlocked:
+    case kProbUnsignedDriver:
+        return "OpenPort 2.0 (Driver Blocked, Code " + code_str + ")";
+    case kProbFailedInstall:
+        return "OpenPort 2.0 (Driver Missing, Code " + code_str + ")";
+    case kProbNotConfigured:
+        return "OpenPort 2.0 (Driver Not Configured, Code " + code_str + ")";
+    case kProbRegistry:
+        return "OpenPort 2.0 (Driver Registry Error, Code " + code_str + ")";
+    case kProbFailedStart:
+    default:
+        return "OpenPort 2.0 (Driver Error, Code " + code_str + ")";
+    }
+}
+
+std::string format_driver_problem_guidance(ULONG problem) {
+    constexpr std::string_view kInstallWinUsb =
+        "Install openport-winusb (Microsoft-signed WinUSB driver, "
+        "works with Windows 11 Memory Integrity enabled).";
+    switch (problem) {
+    case kProbDriverFailedLoad:
+    case kProbDriverBlocked:
+    case kProbUnsignedDriver:
+        return "Windows blocked the OpenPort 2.0 driver (Code " + std::to_string(problem) +
+               "). " + std::string(kInstallWinUsb);
+    case kProbFailedInstall:
+        return "No driver is installed for the OpenPort 2.0 cable (Code 28). " +
+               std::string(kInstallWinUsb);
+    case kProbNotConfigured:
+        return "The OpenPort 2.0 driver is not configured properly (Code 1). " +
+               std::string(kInstallWinUsb);
+    case kProbRegistry:
+        return "Windows reported a driver registry error for OpenPort 2.0 (Code 19). " +
+               std::string(kInstallWinUsb);
+    case kProbFailedStart:
+        return "The OpenPort 2.0 driver failed to start (Code 10). " +
+               std::string(kInstallWinUsb);
+    default:
+        return "Windows reported a driver error for OpenPort 2.0 (Code " +
+               std::to_string(problem) + "). " + std::string(kInstallWinUsb);
+    }
 }
 
 bool devnode_instance_ids_match(std::string_view lhs, std::string_view rhs) noexcept {

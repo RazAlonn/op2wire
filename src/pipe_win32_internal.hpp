@@ -202,6 +202,8 @@ enum class OpenPortInterfaceRoute : std::uint8_t {
 [[nodiscard]] std::vector<GUID> parse_reg_multi_sz_guids(std::span<const wchar_t> buf);
 [[nodiscard]] DWORD clamp_win32_wait_timeout_ms(std::int64_t remaining_ms) noexcept;
 [[nodiscard]] bool is_blocked_driver_problem(ULONG problem) noexcept;
+[[nodiscard]] std::string format_driver_problem_label(ULONG problem);
+[[nodiscard]] std::string format_driver_problem_guidance(ULONG problem);
 [[nodiscard]] bool devnode_instance_ids_match(std::string_view lhs, std::string_view rhs) noexcept;
 [[nodiscard]] bool contains_openport_vid_pid(std::string_view text);
 [[nodiscard]] std::optional<OpenPortInterfaceRoute> classify_openport_interface_service(
