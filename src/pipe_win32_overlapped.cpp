@@ -70,6 +70,44 @@ BOOL WINAPI default_cancel_io_ex(HANDLE h, LPOVERLAPPED ov) {
     return ::CancelIoEx(h, ov);
 }
 
+BOOL WINAPI default_escape_comm_function(HANDLE h, DWORD func) {
+    return ::EscapeCommFunction(h, func);
+}
+
+BOOL WINAPI default_purge_comm(HANDLE h, DWORD flags) {
+    return ::PurgeComm(h, flags);
+}
+
+HANDLE WINAPI default_create_event_w(
+    LPSECURITY_ATTRIBUTES attrs,
+    BOOL manual_reset,
+    BOOL initial_state,
+    LPCWSTR name) {
+    return ::CreateEventW(attrs, manual_reset, initial_state, name);
+}
+
+struct WaitBudget {
+    DWORD wait_ms = 0U;
+    bool clamped = false;
+};
+
+[[nodiscard]] WaitBudget compute_post_submit_wait_budget(
+    std::chrono::steady_clock::time_point deadline,
+    std::uint32_t timeout_ms) noexcept {
+    if (timeout_ms == 0U) {
+        return WaitBudget{0U, false};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+        return WaitBudget{0U, false};
+    }
+    const auto rem =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    return WaitBudget{
+        win32_test::clamp_win32_wait_timeout_ms(rem),
+        rem > static_cast<std::int64_t>(INFINITE - 1U)};
+}
+
 // ============================================================================
 // Overlapped Handle Pipe (shared by openport.sys direct and usbser.sys COM)
 // ============================================================================
@@ -159,7 +197,26 @@ public:
                 if (wait_rc == WAIT_TIMEOUT) {
                     ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
-                    ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE);
+                    if (ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE) != FALSE) {
+                        if (drained > 0U) {
+                            offset += std::min<std::size_t>(
+                                static_cast<std::size_t>(drained),
+                                chunk);
+                            continue;
+                        }
+                    } else {
+                        const DWORD ov_err = GetLastError();
+                        if (ov_err != ERROR_OPERATION_ABORTED && ov_err != ERROR_SEM_TIMEOUT) {
+                            if (is_disconnect_error(ov_err)) {
+                                return Status::failure(
+                                    Err::Disconnected,
+                                    format_win32_error("OpenPort 2.0 write disconnected", ov_err));
+                            }
+                            return Status::failure(
+                                Err::IoError,
+                                format_win32_error("OpenPort 2.0 overlapped write failed", ov_err));
+                        }
+                    }
                     return Status::failure(Err::Timeout, "OpenPort 2.0 write timed out");
                 }
                 if (wait_rc != WAIT_OBJECT_0 + 1U) {
@@ -230,17 +287,8 @@ public:
             if (closed_.load(std::memory_order_acquire)) {
                 return PipeReadResult{PipeReadStatus::Disconnected, 0U, "OpenPort 2.0 closed"};
             }
-            const auto now = std::chrono::steady_clock::now();
-            DWORD remaining_ms = 0U;
-            bool clamped = false;
-            if (timeout_ms > 0U) {
-                if (now >= deadline) {
-                    return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
-                }
-                const auto rem =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                clamped = rem > static_cast<std::int64_t>(INFINITE - 1U);
-                remaining_ms = win32_test::clamp_win32_wait_timeout_ms(rem);
+            if (timeout_ms > 0U && std::chrono::steady_clock::now() >= deadline) {
+                return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
             }
 
             ResetEvent(read_event_.handle);
@@ -270,9 +318,10 @@ public:
                         format_win32_error("OpenPort 2.0 read failed", err)};
                 }
 
+                const WaitBudget budget = compute_post_submit_wait_budget(deadline, timeout_ms);
                 const std::array<HANDLE, 2> waits = {cancel_event_.handle, read_event_.handle};
                 const DWORD wait_rc =
-                    ops_.wait_for_multiple_objects(2U, waits.data(), FALSE, remaining_ms);
+                    ops_.wait_for_multiple_objects(2U, waits.data(), FALSE, budget.wait_ms);
                 if (wait_rc == WAIT_OBJECT_0) {
                     ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
@@ -285,14 +334,29 @@ public:
                 if (wait_rc == WAIT_TIMEOUT) {
                     ops_.cancel_io_ex(io.handle(), &ov);
                     DWORD drained = 0U;
-                    if (ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE) != FALSE &&
-                        drained > 0U) {
-                        return PipeReadResult{
-                            PipeReadStatus::Ok,
-                            static_cast<std::size_t>(drained),
-                            {}};
+                    if (ops_.get_overlapped_result(io.handle(), &ov, &drained, TRUE) != FALSE) {
+                        if (drained > 0U) {
+                            return PipeReadResult{
+                                PipeReadStatus::Ok,
+                                static_cast<std::size_t>(drained),
+                                {}};
+                        }
+                    } else {
+                        const DWORD ov_err = GetLastError();
+                        if (ov_err != ERROR_OPERATION_ABORTED && ov_err != ERROR_SEM_TIMEOUT) {
+                            if (is_disconnect_error(ov_err)) {
+                                return PipeReadResult{
+                                    PipeReadStatus::Disconnected,
+                                    0U,
+                                    format_win32_error("OpenPort 2.0 read disconnected", ov_err)};
+                            }
+                            return PipeReadResult{
+                                PipeReadStatus::IoError,
+                                0U,
+                                format_win32_error("OpenPort 2.0 overlapped read failed", ov_err)};
+                        }
                     }
-                    if (clamped && std::chrono::steady_clock::now() < deadline) {
+                    if (budget.clamped && std::chrono::steady_clock::now() < deadline) {
                         continue;
                     }
                     return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
@@ -419,17 +483,8 @@ private:
             if (closed_.load(std::memory_order_acquire)) {
                 return PipeReadResult{PipeReadStatus::Disconnected, 0U, "OpenPort 2.0 closed"};
             }
-            const auto now = std::chrono::steady_clock::now();
-            DWORD remaining_ms = 0U;
-            bool clamped = false;
-            if (timeout_ms > 0U) {
-                if (now >= deadline) {
-                    return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
-                }
-                const auto rem =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                clamped = rem > static_cast<std::int64_t>(INFINITE - 1U);
-                remaining_ms = win32_test::clamp_win32_wait_timeout_ms(rem);
+            if (timeout_ms > 0U && std::chrono::steady_clock::now() >= deadline) {
+                return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
             }
 
             if (!rx_pending_) {
@@ -478,9 +533,10 @@ private:
                 rx_owner_thread_id_ = GetCurrentThreadId();
             }
 
+            const WaitBudget budget = compute_post_submit_wait_budget(deadline, timeout_ms);
             const std::array<HANDLE, 2> waits = {cancel_event_.handle, read_event_.handle};
             const DWORD wait_rc =
-                ops_.wait_for_multiple_objects(2U, waits.data(), FALSE, remaining_ms);
+                ops_.wait_for_multiple_objects(2U, waits.data(), FALSE, budget.wait_ms);
             if (wait_rc == WAIT_OBJECT_0) {
                 ops_.cancel_io_ex(handle, &rx_ov_);
                 DWORD drained = 0U;
@@ -493,7 +549,7 @@ private:
                     "OpenPort 2.0 closed"};
             }
             if (wait_rc == WAIT_TIMEOUT) {
-                if (clamped && std::chrono::steady_clock::now() < deadline) {
+                if (budget.clamped && std::chrono::steady_clock::now() < deadline) {
                     continue;
                 }
                 return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
@@ -700,27 +756,26 @@ Status open_overlapped_pipe(
                 format_win32_error("SetCommTimeouts failed on OpenPort 2.0 serial port", GetLastError()));
         }
 
-        EscapeCommFunction(file.handle, SETDTR);
-        EscapeCommFunction(file.handle, SETRTS);
-        PurgeComm(
+        const Status ctrl_st = win32_test::finalize_serial_port_setup(
             file.handle,
-            PURGE_RXABORT | PURGE_TXABORT | PURGE_RXCLEAR | PURGE_TXCLEAR);
+            label,
+            win32_test::SerialControlOps{&default_escape_comm_function, &default_purge_comm});
+        if (!ctrl_st.ok()) {
+            return ctrl_st;
+        }
     }
 
-    ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    ScopedHandle read_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!cancel_ev.valid() || !read_ev.valid() || !write_ev.valid()) {
-        return Status::failure(
-            Err::IoError,
-            format_win32_error("Failed to create overlapped events", GetLastError()));
+    win32_test::OverlappedEvents events;
+    const Status ev_st = win32_test::create_overlapped_events(events);
+    if (!ev_st.ok()) {
+        return ev_st;
     }
 
     out_pipe = std::make_unique<WinOverlappedFilePipe>(
         std::move(file),
-        std::move(cancel_ev),
-        std::move(read_ev),
-        std::move(write_ev),
+        std::move(events.cancel_ev),
+        std::move(events.read_ev),
+        std::move(events.write_ev),
         is_serial ? kSerialMaxWriteChunk : kDirectMaxWriteChunk,
         is_serial);
     return Status::success();
@@ -740,23 +795,98 @@ WinFileIoOps default_win_file_io_ops() noexcept {
     return ops;
 }
 
+Status finalize_serial_port_setup(
+    HANDLE file_handle,
+    std::string_view label,
+    SerialControlOps ops) {
+    const auto check_escape = [&](DWORD func) -> Status {
+        if (ops.escape_comm_function != nullptr &&
+            ops.escape_comm_function(file_handle, func) == FALSE) {
+            const DWORD err = GetLastError();
+            const Status mapped = map_open_error(err, label);
+            if (mapped.err == Err::NotFound) {
+                return mapped;
+            }
+        }
+        return Status::success();
+    };
+
+    if (const Status dtr_st = check_escape(SETDTR); !dtr_st.ok()) {
+        return dtr_st;
+    }
+    if (const Status rts_st = check_escape(SETRTS); !rts_st.ok()) {
+        return rts_st;
+    }
+
+    if (ops.purge_comm == nullptr ||
+        ops.purge_comm(
+            file_handle,
+            PURGE_RXABORT | PURGE_TXABORT | PURGE_RXCLEAR | PURGE_TXCLEAR) == FALSE) {
+        const DWORD err = ops.purge_comm == nullptr ? ERROR_INVALID_FUNCTION : GetLastError();
+        const Status mapped = map_open_error(err, label);
+        if (mapped.err == Err::NotFound || mapped.err == Err::Busy) {
+            return mapped;
+        }
+        return Status::failure(
+            Err::IoError,
+            format_win32_error("PurgeComm failed on OpenPort 2.0 serial port", err));
+    }
+
+    return Status::success();
+}
+
+Status create_overlapped_events(
+    OverlappedEvents& out_events,
+    FnCreateEventW create_event_fn) {
+    out_events = OverlappedEvents{};
+    const FnCreateEventW fn =
+        create_event_fn != nullptr ? create_event_fn : &default_create_event_w;
+
+    ScopedHandle cancel_ev(fn(nullptr, TRUE, FALSE, nullptr));
+    if (!cancel_ev.valid()) {
+        const DWORD err = GetLastError();
+        return Status::failure(
+            Err::IoError,
+            format_win32_error("Failed to create overlapped events", err));
+    }
+
+    ScopedHandle read_ev(fn(nullptr, TRUE, FALSE, nullptr));
+    if (!read_ev.valid()) {
+        const DWORD err = GetLastError();
+        return Status::failure(
+            Err::IoError,
+            format_win32_error("Failed to create overlapped events", err));
+    }
+
+    ScopedHandle write_ev(fn(nullptr, TRUE, FALSE, nullptr));
+    if (!write_ev.valid()) {
+        const DWORD err = GetLastError();
+        return Status::failure(
+            Err::IoError,
+            format_win32_error("Failed to create overlapped events", err));
+    }
+
+    out_events.cancel_ev = std::move(cancel_ev);
+    out_events.read_ev = std::move(read_ev);
+    out_events.write_ev = std::move(write_ev);
+    return Status::success();
+}
+
 std::unique_ptr<BytePipe> make_overlapped_file_pipe(
     HANDLE file_handle,
     std::size_t max_write_chunk,
     bool is_serial,
     WinFileIoOps ops) {
     ScopedHandle owned_file(file_handle);
-    ScopedHandle cancel_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    ScopedHandle read_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!cancel_ev.valid() || !read_ev.valid() || !write_ev.valid()) {
+    OverlappedEvents events;
+    if (!create_overlapped_events(events).ok()) {
         return nullptr;
     }
     return std::make_unique<WinOverlappedFilePipe>(
         std::move(owned_file),
-        std::move(cancel_ev),
-        std::move(read_ev),
-        std::move(write_ev),
+        std::move(events.cancel_ev),
+        std::move(events.read_ev),
+        std::move(events.write_ev),
         max_write_chunk,
         is_serial,
         ops);

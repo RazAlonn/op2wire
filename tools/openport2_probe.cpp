@@ -1,16 +1,22 @@
 #include "openport2/device.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <string_view>
 
 namespace {
+
+constexpr std::uint32_t kMaxListenPollMs = 100U;
 
 [[nodiscard]] const char* summary_name(openport2::ProbeSummary summary) noexcept {
     switch (summary) {
@@ -66,6 +72,64 @@ namespace {
     return true;
 }
 
+[[nodiscard]] int finish_stdout() {
+    std::cout.flush();
+    if (!std::cout.good()) {
+        std::cerr << "Failed to write standard output\n";
+        return 1;
+    }
+    return 0;
+}
+
+[[nodiscard]] std::string format_can_frame(const openport2::RxFrame& frame) {
+    std::ostringstream oss;
+    oss << frame.timestamp_us << " us  0x" << std::hex << std::uppercase;
+    if (frame.is_extended) {
+        oss << std::setw(8) << std::setfill('0') << frame.can_id << 'X';
+    } else {
+        oss << frame.can_id;
+    }
+    const auto payload = frame.payload();
+    oss << std::dec << " [" << payload.size() << ']';
+    oss << std::hex << std::uppercase << std::setfill('0');
+    for (const std::uint8_t byte : payload) {
+        oss << ' ' << std::setw(2) << static_cast<unsigned>(byte);
+    }
+    if (frame.is_tx_echo) {
+        oss << " [tx]";
+    }
+    return oss.str();
+}
+
+[[nodiscard]] std::chrono::steady_clock::time_point compute_listen_deadline(
+    std::chrono::steady_clock::time_point start,
+    std::uint32_t duration_sec) noexcept {
+    using SecRep = std::chrono::seconds::rep;
+    const auto max_sec = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::time_point::max() - start);
+    const SecRep req_sec = static_cast<SecRep>(duration_sec);
+    if (req_sec >= max_sec.count()) {
+        return std::chrono::steady_clock::time_point::max();
+    }
+    return start + std::chrono::seconds(req_sec);
+}
+
+[[nodiscard]] std::uint32_t compute_listen_poll_ms(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point end) noexcept {
+    if (now >= end) {
+        return 0U;
+    }
+    using MsRep = std::chrono::milliseconds::rep;
+    const MsRep remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+    if (remaining_ms <= 0) {
+        return 0U;
+    }
+    const MsRep clamped = std::min<MsRep>(remaining_ms, static_cast<MsRep>(kMaxListenPollMs));
+    return static_cast<std::uint32_t>(clamped);
+}
+
 int run_probe() {
     const openport2::ProbeResult res = openport2::probe();
     std::cout << "summary: " << summary_name(res.summary) << '\n';
@@ -79,7 +143,7 @@ int run_probe() {
             std::cout << "    guidance: " << ep.guidance << '\n';
         }
     }
-    return 0;
+    return finish_stdout();
 }
 
 int run_vbatt() {
@@ -102,7 +166,7 @@ int run_vbatt() {
     }
     std::cout << "vbatt: " << mv << " mV (" << std::fixed << std::setprecision(2)
               << (static_cast<double>(mv) / 1000.0) << " V)\n";
-    return 0;
+    return finish_stdout();
 }
 
 int run_listen(std::uint32_t bitrate, std::uint32_t duration_sec) {
@@ -126,31 +190,35 @@ int run_listen(std::uint32_t bitrate, std::uint32_t duration_sec) {
     }
     dev->clear_rx();
 
-    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(duration_sec);
+    const auto end = compute_listen_deadline(std::chrono::steady_clock::now(), duration_sec);
     std::array<openport2::RxFrame, 32> batch{};
     std::size_t total = 0U;
-    while (std::chrono::steady_clock::now() < end) {
+    for (;;) {
+        const std::uint32_t poll_ms =
+            compute_listen_poll_ms(std::chrono::steady_clock::now(), end);
+        if (poll_ms == 0U) {
+            break;
+        }
         std::size_t count = 0U;
-        const openport2::Status rst = dev->read_can(batch, count, 100U);
+        const openport2::Status rst = dev->read_can(batch, count, poll_ms);
         if (!rst.ok()) {
             std::cerr << "read_can failed: " << rst.detail << '\n';
             return 1;
         }
+        if (std::chrono::steady_clock::now() > end) {
+            break;
+        }
         for (std::size_t i = 0U; i < count; ++i) {
-            const openport2::RxFrame& f = batch[i];
-            std::cout << std::dec << f.timestamp_us << " us  0x" << std::hex << std::uppercase
-                      << f.can_id << " [" << std::dec << static_cast<unsigned>(f.dlc) << "]";
-            for (std::uint8_t b = 0U; b < f.dlc; ++b) {
-                std::cout << ' ' << std::hex << std::setw(2) << std::setfill('0')
-                          << static_cast<unsigned>(f.data[b]);
-            }
-            std::cout << std::dec << '\n';
+            std::cout << format_can_frame(batch[i]) << '\n';
             ++total;
+        }
+        if (!std::cout.good()) {
+            return finish_stdout();
         }
     }
 
     std::cout << "received " << total << " frame(s)\n";
-    return 0;
+    return finish_stdout();
 }
 
 } // namespace

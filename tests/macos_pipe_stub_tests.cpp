@@ -1,4 +1,5 @@
 #include "byte_pipe.hpp"
+#include "posix_serial_internal.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -56,6 +58,8 @@ struct MockIoKitState {
     int reset_calls = 0;
     int live_cf_refs = 0;
     int live_io_refs = 0;
+    bool matching_returns_null = false;
+    kern_return_t matching_services_result = KERN_SUCCESS;
     std::vector<FakeServiceDesc> active_handles;
 
     void reset() {
@@ -67,6 +71,8 @@ struct MockIoKitState {
         reset_calls = 0;
         live_cf_refs = 0;
         live_io_refs = 0;
+        matching_returns_null = false;
+        matching_services_result = KERN_SUCCESS;
         active_handles.clear();
     }
 };
@@ -198,7 +204,7 @@ kern_return_t IOObjectRelease(io_object_t object) {
 }
 
 CFMutableDictionaryRef IOServiceMatching(const char* name) {
-    if (name == nullptr) {
+    if (name == nullptr || g_io.matching_returns_null) {
         return nullptr;
     }
     auto* obj = new FakeCfObject{kCfDictTypeId, std::string(name), 0};
@@ -215,6 +221,9 @@ kern_return_t IOServiceGetMatchingServices(
     CFRelease(matching);
     if (existing == nullptr) {
         return -1;
+    }
+    if (g_io.matching_services_result != KERN_SUCCESS) {
+        return g_io.matching_services_result;
     }
     g_io.current_attempt = 0U;
     g_io.current_index = 0U;
@@ -464,6 +473,137 @@ void test_u11_mixed_vanished_ready_and_permission_denied() {
     }
 }
 
+struct ScopedAccessHook {
+    explicit ScopedAccessHook(openport2::detail::macos_test::AccessFn fn) noexcept {
+        openport2::detail::macos_test::set_access_fn(fn);
+    }
+    ~ScopedAccessHook() { openport2::detail::macos_test::set_access_fn(nullptr); }
+
+    ScopedAccessHook(const ScopedAccessHook&) = delete;
+    ScopedAccessHook& operator=(const ScopedAccessHook&) = delete;
+};
+
+std::string g_eio_path;
+
+int mock_access_eio_for_target(const char* path, int mode) noexcept {
+    if (path != nullptr && g_eio_path == path) {
+        errno = EIO;
+        return -1;
+    }
+    return ::access(path, mode);
+}
+
+void test_issue28_access_eio_does_not_report_ready() {
+    ScopedTempFile eio_file(make_temp_path("cu_i28_eio"));
+    ScopedTempFile ready_file(make_temp_path("cu_i28_ready"));
+    CHECK(create_rw_file(eio_file.path));
+    CHECK(create_rw_file(ready_file.path));
+
+    g_eio_path = eio_file.path;
+    const ScopedAccessHook hook(&mock_access_eio_for_target);
+
+    // Only an EIO endpoint present: must NOT report Ready (skipped).
+    {
+        g_io.reset();
+        g_io.attempts = {{
+            {0x0403, 0xCC4D, eio_file.path},
+        }};
+        g_io.invalidate_after_attempt = {false};
+
+        const openport2::ProbeResult res = openport2::detail::platform_probe();
+        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+        CHECK(res.endpoints.empty());
+        CHECK(g_io.live_cf_refs == 0);
+        CHECK(g_io.live_io_refs == 0);
+    }
+
+    // EIO endpoint alongside a healthy Ready endpoint: only Ready endpoint is reported.
+    {
+        g_io.reset();
+        g_io.attempts = {{
+            {0x0403, 0xCC4D, eio_file.path},
+            {0x0403, 0xCC4D, ready_file.path},
+        }};
+        g_io.invalidate_after_attempt = {false};
+
+        const openport2::ProbeResult res = openport2::detail::platform_probe();
+        CHECK(res.summary == openport2::ProbeSummary::Ready);
+        CHECK(res.endpoints.size() == 1U);
+        if (res.endpoints.size() == 1U) {
+            CHECK(res.endpoints[0].id == "macos-serial:" + ready_file.path);
+            CHECK(res.endpoints[0].health == openport2::EndpointHealth::Ready);
+        }
+        CHECK(g_io.live_cf_refs == 0);
+        CHECK(g_io.live_io_refs == 0);
+    }
+}
+
+void test_issue29_iokit_failure_reports_io_error_and_guidance() {
+    // Apple kIOReturnUnsupported (0xE00002C7) as signed 32-bit kern_return_t.
+    constexpr kern_return_t kIoReturnUnsupported = -536870201;
+
+    g_io.reset();
+    g_io.matching_services_result = kIoReturnUnsupported;
+
+    {
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::string label;
+        const openport2::Status st = openport2::detail::platform_open_pipe({}, pipe, label);
+        CHECK(!st.ok());
+        CHECK(st.err == openport2::Err::IoError);
+        CHECK(pipe == nullptr);
+        CHECK(label.empty());
+        CHECK(st.detail.find("-536870201") != std::string::npos);
+        CHECK(g_io.live_cf_refs == 0);
+        CHECK(g_io.live_io_refs == 0);
+    }
+
+    {
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::string label;
+        const openport2::Status st =
+            openport2::detail::platform_open_pipe("macos-serial:/dev/cu.usbmodem1", pipe, label);
+        CHECK(!st.ok());
+        CHECK(st.err == openport2::Err::IoError);
+        CHECK(pipe == nullptr);
+        CHECK(g_io.live_cf_refs == 0);
+        CHECK(g_io.live_io_refs == 0);
+    }
+
+    {
+        const openport2::ProbeResult res = openport2::detail::platform_probe();
+        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+        CHECK(res.endpoints.empty());
+        CHECK(!res.guidance.empty());
+        CHECK(res.guidance != "Connect an OpenPort 2.0 cable over USB.");
+        CHECK(res.guidance.find("IOKit") != std::string::npos);
+        CHECK(res.guidance.find("-536870201") != std::string::npos);
+        CHECK(g_io.live_cf_refs == 0);
+        CHECK(g_io.live_io_refs == 0);
+    }
+
+    // IOServiceMatching returning nullptr also reports scan failure.
+    {
+        g_io.reset();
+        g_io.matching_returns_null = true;
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::string label;
+        const openport2::Status st = openport2::detail::platform_open_pipe({}, pipe, label);
+        CHECK(!st.ok());
+        CHECK(st.err == openport2::Err::IoError);
+        CHECK(pipe == nullptr);
+
+        const openport2::ProbeResult res = openport2::detail::platform_probe();
+        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+        CHECK(res.endpoints.empty());
+        CHECK(res.guidance != "Connect an OpenPort 2.0 cable over USB.");
+        CHECK(res.guidance.find("IOKit") != std::string::npos);
+        CHECK(g_io.live_cf_refs == 0);
+        CHECK(g_io.live_io_refs == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -472,6 +612,8 @@ int main() {
     test_u08_persistent_invalidation_is_bounded();
     test_u11_vanished_enoent_node_is_skipped();
     test_u11_mixed_vanished_ready_and_permission_denied();
+    test_issue28_access_eio_does_not_report_ready();
+    test_issue29_iokit_failure_reports_io_error_and_guidance();
 
     if (g_failures != 0) {
         std::cerr << "macos_pipe_stub_tests FAILED (" << g_failures << " failures)\n";

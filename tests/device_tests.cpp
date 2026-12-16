@@ -4,10 +4,12 @@
 
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -1358,6 +1360,957 @@ void test_auto_open_preserves_non_ready_guidance_when_ready_disappears() {
     }
 }
 
+void test_partial_write_timeout_retires_transport() {
+    // #02: Any write_all() failure (including Err::Timeout) must retire the transport so a
+    // partial binary command prefix cannot corrupt the next transmission.
+    struct TimeoutWriteControl {
+        std::atomic<bool> timeout_next_write{false};
+        std::atomic<bool> pipe_closed{false};
+        std::atomic<int> writes_after_timeout{0};
+        std::atomic<bool> timed_out_once{false};
+    };
+
+    class TimeoutWritePipe final : public openport2::detail::BytePipe {
+    public:
+        TimeoutWritePipe(
+            std::unique_ptr<openport2::detail::BytePipe> inner,
+            std::shared_ptr<TimeoutWriteControl> ctrl)
+            : inner_(std::move(inner)), ctrl_(std::move(ctrl)) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t> data) override {
+            if (ctrl_->timed_out_once.load(std::memory_order_acquire)) {
+                ctrl_->writes_after_timeout.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (ctrl_->timeout_next_write.exchange(false, std::memory_order_acq_rel)) {
+                ctrl_->timed_out_once.store(true, std::memory_order_release);
+                return openport2::Status::failure(
+                    openport2::Err::Timeout,
+                    "Simulated partial write timeout");
+            }
+            return inner_->write_all(data);
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t> buffer,
+            std::uint32_t timeout_ms) override {
+            return inner_->read_some(buffer, timeout_ms);
+        }
+
+        void close() noexcept override {
+            ctrl_->pipe_closed.store(true, std::memory_order_release);
+            inner_->close();
+        }
+
+    private:
+        std::unique_ptr<openport2::detail::BytePipe> inner_;
+        std::shared_ptr<TimeoutWriteControl> ctrl_;
+    };
+
+    // 1. Async write_can(timeout_ms = 0).
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto ctrl = std::make_shared<TimeoutWriteControl>();
+        auto pipe = std::make_unique<TimeoutWritePipe>(fake->make_pipe(), ctrl);
+
+        std::unique_ptr<openport2::Device> dev;
+        CHECK(openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev).ok());
+        if (dev) {
+            ctrl->timeout_next_write.store(true, std::memory_order_release);
+            const std::array<std::uint8_t, 1> p1 = {0x42U};
+            const openport2::Status st1 = dev->write_can(0x123U, p1, 0U, openport2::TxFlags::None);
+            CHECK(st1.err == openport2::Err::Timeout);
+            CHECK(ctrl->pipe_closed.load(std::memory_order_acquire));
+
+            const std::array<std::uint8_t, 1> p2 = {0x43U};
+            const openport2::Status st2 = dev->write_can(0x234U, p2, 0U, openport2::TxFlags::None);
+            CHECK(st2.err == openport2::Err::IoError);
+            CHECK(ctrl->writes_after_timeout.load(std::memory_order_relaxed) == 0);
+
+            std::array<openport2::RxFrame, 4> rx{};
+            std::size_t count = 0U;
+            CHECK(dev->read_can(rx, count, 100U).err == openport2::Err::IoError);
+            CHECK(count == 0U);
+            dev->close();
+        }
+    }
+
+    // 2. Blocking write_can(timeout_ms > 0).
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto ctrl = std::make_shared<TimeoutWriteControl>();
+        auto pipe = std::make_unique<TimeoutWritePipe>(fake->make_pipe(), ctrl);
+
+        std::unique_ptr<openport2::Device> dev;
+        CHECK(openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev).ok());
+        if (dev) {
+            ctrl->timeout_next_write.store(true, std::memory_order_release);
+            const std::array<std::uint8_t, 1> p1 = {0x42U};
+            const openport2::Status st1 =
+                dev->write_can(0x123U, p1, 100U, openport2::TxFlags::None);
+            CHECK(st1.err == openport2::Err::Timeout);
+            CHECK(ctrl->pipe_closed.load(std::memory_order_acquire));
+
+            const std::array<std::uint8_t, 1> p2 = {0x43U};
+            const openport2::Status st2 =
+                dev->write_can(0x234U, p2, 100U, openport2::TxFlags::None);
+            CHECK(st2.err == openport2::Err::IoError);
+            CHECK(ctrl->writes_after_timeout.load(std::memory_order_relaxed) == 0);
+
+            std::uint32_t mv = 0U;
+            CHECK(dev->read_vbatt_mv(mv).err == openport2::Err::IoError);
+            dev->close();
+        }
+    }
+}
+
+void test_blocking_tx_timeout_uncapped_and_overflow_safe() {
+    // #06: Host reply wait must not silently cap at 60 s and must saturate safely near UINT32_MAX.
+    constexpr std::uint32_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
+    CHECK(openport2::wire::compute_tx_reply_wait_ms(59'800U) == 60'000U);
+    CHECK(openport2::wire::compute_tx_reply_wait_ms(59'801U) == 60'001U);
+    CHECK(openport2::wire::compute_tx_reply_wait_ms(60'000U) == 60'200U);
+    CHECK(openport2::wire::compute_tx_reply_wait_ms(70'000U) == 70'200U);
+    CHECK(openport2::wire::compute_tx_reply_wait_ms(kMaxU32 - 200U) == kMaxU32);
+    CHECK(openport2::wire::compute_tx_reply_wait_ms(kMaxU32 - 100U) == kMaxU32);
+    CHECK(openport2::wire::compute_tx_reply_wait_ms(kMaxU32) == kMaxU32);
+
+    // End-to-end: timeout_ms = 70,000 and timeout_ms = UINT32_MAX with a delayed reply (> 200 ms)
+    // must not wrap wait_ms or overflow steady_clock deadlines.
+    class DelayedAtt5ReplyPipe final : public openport2::detail::BytePipe {
+    public:
+        explicit DelayedAtt5ReplyPipe(std::unique_ptr<openport2::detail::BytePipe> inner)
+            : inner_(std::move(inner)) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t> data) override {
+            const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+            if (text.starts_with("att5 ")) {
+                delay_next_read_.store(true, std::memory_order_release);
+            }
+            return inner_->write_all(data);
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t> buffer,
+            std::uint32_t timeout_ms) override {
+            if (delay_next_read_.exchange(false, std::memory_order_acq_rel)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            return inner_->read_some(buffer, timeout_ms);
+        }
+
+        void close() noexcept override { inner_->close(); }
+
+    private:
+        std::unique_ptr<openport2::detail::BytePipe> inner_;
+        std::atomic<bool> delay_next_read_{false};
+    };
+
+    auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+    auto pipe = std::make_unique<DelayedAtt5ReplyPipe>(fake->make_pipe());
+    std::unique_ptr<openport2::Device> dev;
+    CHECK(openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev).ok());
+    if (!dev) {
+        return;
+    }
+
+    const std::array<std::uint8_t, 2> payload = {0x12, 0x34};
+    CHECK(dev->write_can(0x740U, payload, 70'000U, openport2::TxFlags::None).ok());
+    CHECK(dev->write_can(0x740U, payload, kMaxU32, openport2::TxFlags::None).ok());
+
+    const auto log = fake->tx_log();
+    CHECK(log.size() == 2U);
+    if (log.size() == 2U) {
+        CHECK(log[0].timeout_us == 70'000'000ULL);
+        CHECK(log[1].timeout_us == static_cast<std::uint64_t>(kMaxU32) * 1000ULL);
+    }
+    dev->close();
+}
+
+void test_unplug_after_ats5_ack_skips_dead_candidate() {
+    // #07: If candidate A disconnects immediately after acknowledging ats5, open_with_hooks must
+    // reject dead candidate A and fall back to healthy candidate B.
+    struct RaceState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool ats5_sent = false;
+        bool disconnect_delivered = false;
+    };
+
+    class DieAfterAts5Pipe final : public openport2::detail::BytePipe {
+    public:
+        DieAfterAts5Pipe(
+            std::shared_ptr<openport2::test::FakeOpenPortDevice> fake,
+            std::unique_ptr<openport2::detail::BytePipe> inner,
+            std::shared_ptr<RaceState> state)
+            : fake_(std::move(fake)), inner_(std::move(inner)), state_(std::move(state)) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t> data) override {
+            const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+            if (text.starts_with("ats5 ")) {
+                const openport2::Status st = inner_->write_all(data);
+                if (!st.ok()) {
+                    return st;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(state_->mu);
+                    state_->ats5_sent = true;
+                }
+                fake_->simulate_unplug();
+                // Wait until reader_loop has consumed both the ats5 ACK and the subsequent
+                // Disconnected status before write_all() returns so pending_.reply and
+                // disconnected_ are deterministically both true when initialize() checks state.
+                {
+                    std::unique_lock<std::mutex> lk(state_->mu);
+                    state_->cv.wait(lk, [this] { return state_->disconnect_delivered; });
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                return openport2::Status::success();
+            }
+            return inner_->write_all(data);
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t> buffer,
+            std::uint32_t timeout_ms) override {
+            const openport2::detail::PipeReadResult res = inner_->read_some(buffer, timeout_ms);
+            if (res.status == openport2::detail::PipeReadStatus::Disconnected) {
+                bool should_notify = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_->mu);
+                    if (state_->ats5_sent) {
+                        state_->disconnect_delivered = true;
+                        should_notify = true;
+                    }
+                }
+                if (should_notify) {
+                    state_->cv.notify_all();
+                }
+            }
+            return res;
+        }
+
+        void close() noexcept override { inner_->close(); }
+
+    private:
+        std::shared_ptr<openport2::test::FakeOpenPortDevice> fake_;
+        std::unique_ptr<openport2::detail::BytePipe> inner_;
+        std::shared_ptr<RaceState> state_;
+    };
+
+    auto dead_a = std::make_shared<openport2::test::FakeOpenPortDevice>();
+    auto race_state = std::make_shared<RaceState>();
+    auto healthy_b = std::make_shared<openport2::test::FakeOpenPortDevice>();
+    healthy_b->set_firmware_version("1.17.4877");
+
+    std::vector<std::string> attempted;
+    openport2::detail::PlatformOpenHooks hooks;
+    hooks.probe = []() {
+        openport2::ProbeResult res;
+        res.summary = openport2::ProbeSummary::Ready;
+        res.endpoints.push_back(
+            openport2::Endpoint{"cand-a", "Dead A", openport2::EndpointHealth::Ready, {}});
+        res.endpoints.push_back(
+            openport2::Endpoint{"cand-b", "Healthy B", openport2::EndpointHealth::Ready, {}});
+        return res;
+    };
+    hooks.open_pipe = [&](std::string_view id,
+                          std::unique_ptr<openport2::detail::BytePipe>& out_pipe,
+                          std::string& out_label) -> openport2::Status {
+        attempted.emplace_back(id);
+        if (id == "cand-a") {
+            out_pipe = std::make_unique<DieAfterAts5Pipe>(dead_a, dead_a->make_pipe(), race_state);
+            out_label = "Dead A";
+            return openport2::Status::success();
+        }
+        if (id == "cand-b") {
+            out_pipe = healthy_b->make_pipe();
+            out_label = "Healthy B";
+            return openport2::Status::success();
+        }
+        return openport2::Status::failure(openport2::Err::NotFound, "unknown");
+    };
+
+    std::unique_ptr<openport2::Device> dev;
+    const openport2::Status st = openport2::detail::open_with_hooks(500'000U, {}, hooks, dev);
+    CHECK(st.ok());
+    CHECK(dev != nullptr);
+    CHECK(attempted.size() == 2U);
+    if (dev) {
+        CHECK(dev->label() == "Healthy B");
+        std::uint32_t mv = 0U;
+        CHECK(dev->read_vbatt_mv(mv).ok());
+        dev->close();
+    }
+}
+
+void test_init_exception_and_failed_ats5_cleanup() {
+    // #08: Exception before ati must not transmit atc5 or atz during stack unwinding.
+    {
+        struct ThrowAtiState {
+            std::atomic<bool> closed{false};
+        };
+
+        class ThrowAtiPipe final : public openport2::detail::BytePipe {
+        public:
+            ThrowAtiPipe(
+                std::unique_ptr<openport2::detail::BytePipe> inner,
+                std::shared_ptr<ThrowAtiState> state)
+                : inner_(std::move(inner)), state_(std::move(state)) {}
+
+            openport2::Status write_all(std::span<const std::uint8_t> data) override {
+                const std::string_view text(
+                    reinterpret_cast<const char*>(data.data()), data.size());
+                if (text.find("ati") != std::string_view::npos) {
+                    throw std::runtime_error("simulated ati write failure");
+                }
+                return inner_->write_all(data);
+            }
+
+            openport2::detail::PipeReadResult read_some(
+                std::span<std::uint8_t> buffer,
+                std::uint32_t timeout_ms) override {
+                return inner_->read_some(buffer, timeout_ms);
+            }
+
+            void close() noexcept override {
+                state_->closed.store(true, std::memory_order_release);
+                inner_->close();
+            }
+
+        private:
+            std::unique_ptr<openport2::detail::BytePipe> inner_;
+            std::shared_ptr<ThrowAtiState> state_;
+        };
+
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto state = std::make_shared<ThrowAtiState>();
+        auto pipe = std::make_unique<ThrowAtiPipe>(fake->make_pipe(), state);
+        std::unique_ptr<openport2::Device> dev;
+        bool caught = false;
+        try {
+            const openport2::Status st =
+                openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev);
+            (void)st;
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught);
+        CHECK(dev == nullptr);
+        CHECK(state->closed.load(std::memory_order_acquire));
+        CHECK(!fake->saw_atc5());
+        CHECK(!fake->saw_atz());
+    }
+
+    // Helper pipe that injects a specific firmware error code on ats5.
+    class FailAts5Pipe final : public openport2::detail::BytePipe {
+    public:
+        FailAts5Pipe(
+            std::shared_ptr<openport2::test::FakeOpenPortDevice> fake,
+            std::unique_ptr<openport2::detail::BytePipe> inner,
+            std::int32_t err_code)
+            : fake_(std::move(fake)), inner_(std::move(inner)), err_code_(err_code) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t> data) override {
+            const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+            if (text.starts_with("ats5 ")) {
+                fake_->set_next_error(err_code_);
+            }
+            return inner_->write_all(data);
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t> buffer,
+            std::uint32_t timeout_ms) override {
+            return inner_->read_some(buffer, timeout_ms);
+        }
+
+        void close() noexcept override { inner_->close(); }
+
+    private:
+        std::shared_ptr<openport2::test::FakeOpenPortDevice> fake_;
+        std::unique_ptr<openport2::detail::BytePipe> inner_;
+        std::int32_t err_code_ = 0;
+    };
+
+    // M2: ats5 returning are 7 after ato5 succeeded must send atc5 + atz during teardown.
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto pipe = std::make_unique<FailAts5Pipe>(fake, fake->make_pipe(), 7);
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev);
+        CHECK(st.err == openport2::Err::ProtocolError);
+        CHECK(st.device_code == 7);
+        CHECK(dev == nullptr);
+        CHECK(fake->saw_atc5());
+        CHECK(fake->saw_atz());
+        CHECK(!fake->can_connected());
+        CHECK(!fake->protocol_violation());
+    }
+
+    // M2 + M3: ats5 returning are 8 retires the pipe immediately, so teardown skips atc5 + atz.
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto pipe = std::make_unique<FailAts5Pipe>(fake, fake->make_pipe(), 8);
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev);
+        CHECK(st.err == openport2::Err::Disconnected);
+        CHECK(st.device_code == 8);
+        CHECK(dev == nullptr);
+        CHECK(!fake->saw_atc5());
+        CHECK(!fake->saw_atz());
+    }
+}
+
+void test_reopen_sequence_stride_ignores_stale_aro() {
+    // #09: Consecutive opens advance the initial sequence seed so a stale buffered aro <prev_seq>
+    // from a prior session cannot mask a new session's are 14 (Busy) reply on ata.
+    auto extract_ata_seq = [](const std::vector<std::string>& history) -> std::uint16_t {
+        for (const std::string& line : history) {
+            if (line.starts_with("ata ")) {
+                const std::string_view rest = std::string_view(line).substr(4U);
+                std::uint16_t seq = 0U;
+                const auto [ptr, ec] =
+                    std::from_chars(rest.data(), rest.data() + rest.size(), seq);
+                if (ec == std::errc{} && ptr == rest.data() + rest.size()) {
+                    return seq;
+                }
+            }
+        }
+        return 0U;
+    };
+
+    auto fake1 = std::make_shared<openport2::test::FakeOpenPortDevice>();
+    std::unique_ptr<openport2::Device> dev1;
+    CHECK(openport2::detail::open_with_pipe(fake1->make_pipe(), "Session 1", 500'000U, dev1).ok());
+    if (!dev1) {
+        return;
+    }
+    const std::uint16_t seq1 = extract_ata_seq(fake1->command_history());
+    CHECK(seq1 != 0U);
+    dev1->close();
+
+    class StaleAroOnAtaPipe final : public openport2::detail::BytePipe {
+    public:
+        StaleAroOnAtaPipe(
+            std::shared_ptr<openport2::test::FakeOpenPortDevice> fake,
+            std::unique_ptr<openport2::detail::BytePipe> inner,
+            std::uint16_t stale_seq)
+            : fake_(std::move(fake)), inner_(std::move(inner)), stale_seq_(stale_seq) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t> data) override {
+            const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+            if (text.starts_with("ata ")) {
+                const std::string stale = "aro " + std::to_string(stale_seq_) + "\r\n";
+                fake_->inject_raw_bytes(std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(stale.data()),
+                    stale.size()));
+                fake_->set_next_error(14);
+            }
+            return inner_->write_all(data);
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t> buffer,
+            std::uint32_t timeout_ms) override {
+            return inner_->read_some(buffer, timeout_ms);
+        }
+
+        void close() noexcept override { inner_->close(); }
+
+    private:
+        std::shared_ptr<openport2::test::FakeOpenPortDevice> fake_;
+        std::unique_ptr<openport2::detail::BytePipe> inner_;
+        std::uint16_t stale_seq_ = 0U;
+    };
+
+    auto fake2 = std::make_shared<openport2::test::FakeOpenPortDevice>();
+    auto pipe2 = std::make_unique<StaleAroOnAtaPipe>(fake2, fake2->make_pipe(), seq1);
+    std::unique_ptr<openport2::Device> dev2;
+    const openport2::Status st2 =
+        openport2::detail::open_with_pipe(std::move(pipe2), "Session 2", 500'000U, dev2);
+    CHECK(st2.err == openport2::Err::Busy);
+    CHECK(st2.device_code == 14);
+    CHECK(dev2 == nullptr);
+
+    const std::uint16_t seq2 = extract_ata_seq(fake2->command_history());
+    CHECK(seq2 != 0U);
+    CHECK(seq2 != seq1);
+}
+
+void test_read_can_monotonic_disconnected_after_unplug_with_buffered_frames() {
+    // #19: Once disconnected, read_can() must immediately and monotonically return
+    // Err::Disconnected even if frames were previously queued in rx_queue_.
+    auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+    std::unique_ptr<openport2::Device> dev;
+    CHECK(openport2::detail::open_with_pipe(fake->make_pipe(), "Fake", 500'000U, dev).ok());
+    if (!dev) {
+        return;
+    }
+
+    const std::array<std::uint8_t, 2> payload = {0xAA, 0xBB};
+    fake->inject_can_rx(0x300U, payload, 100U);
+    fake->inject_can_rx(0x301U, payload, 101U);
+    std::uint32_t mv = 0U;
+    CHECK(dev->read_vbatt_mv(mv).ok()); // Sync barrier so reader_loop queued both frames.
+
+    fake->simulate_unplug();
+
+    // Wait until reader_loop observes unplug via an empty-span poll.
+    std::size_t empty_count = 99U;
+    openport2::Status poll_st = openport2::Status::success();
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < wait_deadline) {
+        poll_st = dev->read_can({}, empty_count, 0U);
+        if (poll_st.err == openport2::Err::Disconnected) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(poll_st.err == openport2::Err::Disconnected);
+    CHECK(empty_count == 0U);
+
+    // Subsequent non-empty read_can() must ALSO return Err::Disconnected (not drain stale frames).
+    std::array<openport2::RxFrame, 4> rx{};
+    std::size_t count = 99U;
+    const openport2::Status st = dev->read_can(rx, count, 0U);
+    CHECK(st.err == openport2::Err::Disconnected);
+    CHECK(count == 0U);
+    dev->close();
+}
+
+void test_cancel_during_final_ats5_returns_cancelled_and_disconnects() {
+    // M1 + M2: Setting cancel while final ats5 is in flight must return Err::Cancelled and run
+    // shutdown(true) so atc5 + atz disconnect the CAN channel on the cable.
+    class CancelOnAts5Pipe final : public openport2::detail::BytePipe {
+    public:
+        CancelOnAts5Pipe(
+            std::unique_ptr<openport2::detail::BytePipe> inner,
+            std::atomic<bool>& cancel)
+            : inner_(std::move(inner)), cancel_(cancel) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t> data) override {
+            const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+            if (text.starts_with("ats5 ")) {
+                cancel_.store(true, std::memory_order_release);
+            }
+            return inner_->write_all(data);
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t> buffer,
+            std::uint32_t timeout_ms) override {
+            return inner_->read_some(buffer, timeout_ms);
+        }
+
+        void close() noexcept override { inner_->close(); }
+
+    private:
+        std::unique_ptr<openport2::detail::BytePipe> inner_;
+        std::atomic<bool>& cancel_;
+    };
+
+    auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+    std::atomic<bool> cancel{false};
+    auto pipe = std::make_unique<CancelOnAts5Pipe>(fake->make_pipe(), cancel);
+
+    std::unique_ptr<openport2::Device> dev;
+    const openport2::Status st =
+        openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev, &cancel);
+    CHECK(st.err == openport2::Err::Cancelled);
+    CHECK(dev == nullptr);
+    CHECK(fake->saw_atc5());
+    CHECK(fake->saw_atz());
+    CHECK(!fake->can_connected());
+    CHECK(!fake->protocol_violation());
+}
+
+void test_contended_close_wakes_reply_waiter_and_bounds_blocked_write() {
+    // M5 (Option 5A) Part 1: Concurrent close() while another thread is waiting for a command
+    // reply wakes the waiter early, acquires cmd_mutex_, and sends atc5 + atz.
+    {
+        struct ReplyBarrier {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool atr_sent = false;
+        };
+
+        class NotifyAtrPipe final : public openport2::detail::BytePipe {
+        public:
+            NotifyAtrPipe(
+                std::unique_ptr<openport2::detail::BytePipe> inner,
+                std::shared_ptr<ReplyBarrier> barrier)
+                : inner_(std::move(inner)), barrier_(std::move(barrier)) {}
+
+            openport2::Status write_all(std::span<const std::uint8_t> data) override {
+                const openport2::Status st = inner_->write_all(data);
+                const std::string_view text(
+                    reinterpret_cast<const char*>(data.data()), data.size());
+                if (st.ok() && text.starts_with("atr ")) {
+                    {
+                        std::lock_guard<std::mutex> lk(barrier_->mu);
+                        barrier_->atr_sent = true;
+                    }
+                    barrier_->cv.notify_all();
+                }
+                return st;
+            }
+
+            openport2::detail::PipeReadResult read_some(
+                std::span<std::uint8_t> buffer,
+                std::uint32_t timeout_ms) override {
+                return inner_->read_some(buffer, timeout_ms);
+            }
+
+            void close() noexcept override { inner_->close(); }
+
+        private:
+            std::unique_ptr<openport2::detail::BytePipe> inner_;
+            std::shared_ptr<ReplyBarrier> barrier_;
+        };
+
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto barrier = std::make_shared<ReplyBarrier>();
+        auto pipe = std::make_unique<NotifyAtrPipe>(fake->make_pipe(), barrier);
+
+        std::unique_ptr<openport2::Device> dev;
+        CHECK(openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev).ok());
+        if (!dev) {
+            return;
+        }
+
+        fake->set_drop_next_reply(true);
+        openport2::Status waiter_st = openport2::Status::success();
+        std::thread waiter([&] {
+            std::uint32_t mv = 0U;
+            waiter_st = dev->read_vbatt_mv(mv);
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(barrier->mu);
+            barrier->cv.wait(lk, [&] { return barrier->atr_sent; });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        dev->close();
+        const auto close_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+        waiter.join();
+
+        CHECK(waiter_st.err == openport2::Err::Disconnected);
+        CHECK(close_ms < 500);
+        CHECK(fake->saw_atc5());
+        CHECK(fake->saw_atz());
+        CHECK(!fake->can_connected());
+        CHECK(!fake->protocol_violation());
+    }
+
+    // M5 (Option 5A) Part 2: Concurrent close() while another thread is blocked inside write_all()
+    // must bound cmd_mutex_ wait, close the pipe to unblock the writer, and finish without deadlock.
+    {
+        struct WriteBlockState {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool in_write = false;
+            bool closed = false;
+        };
+
+        class BlockingWritePipe final : public openport2::detail::BytePipe {
+        public:
+            BlockingWritePipe(
+                std::unique_ptr<openport2::detail::BytePipe> inner,
+                std::shared_ptr<WriteBlockState> state)
+                : inner_(std::move(inner)), state_(std::move(state)) {}
+
+            openport2::Status write_all(std::span<const std::uint8_t> data) override {
+                const std::string_view text(
+                    reinterpret_cast<const char*>(data.data()), data.size());
+                if (text.starts_with("atr ")) {
+                    {
+                        std::lock_guard<std::mutex> lk(state_->mu);
+                        state_->in_write = true;
+                    }
+                    state_->cv.notify_all();
+                    std::unique_lock<std::mutex> lk(state_->mu);
+                    state_->cv.wait(lk, [this] { return state_->closed; });
+                    return openport2::Status::failure(
+                        openport2::Err::Disconnected,
+                        "Write unblocked by pipe close");
+                }
+                return inner_->write_all(data);
+            }
+
+            openport2::detail::PipeReadResult read_some(
+                std::span<std::uint8_t> buffer,
+                std::uint32_t timeout_ms) override {
+                return inner_->read_some(buffer, timeout_ms);
+            }
+
+            void close() noexcept override {
+                {
+                    std::lock_guard<std::mutex> lk(state_->mu);
+                    state_->closed = true;
+                }
+                state_->cv.notify_all();
+                inner_->close();
+            }
+
+        private:
+            std::unique_ptr<openport2::detail::BytePipe> inner_;
+            std::shared_ptr<WriteBlockState> state_;
+        };
+
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto state = std::make_shared<WriteBlockState>();
+        auto pipe = std::make_unique<BlockingWritePipe>(fake->make_pipe(), state);
+
+        std::unique_ptr<openport2::Device> dev;
+        CHECK(openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev).ok());
+        if (!dev) {
+            return;
+        }
+
+        openport2::Status writer_st = openport2::Status::success();
+        std::thread writer([&] {
+            std::uint32_t mv = 0U;
+            writer_st = dev->read_vbatt_mv(mv);
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(state->mu);
+            state->cv.wait(lk, [&] { return state->in_write; });
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        dev->close();
+        const auto close_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+        writer.join();
+
+        CHECK(close_ms < 800);
+        CHECK(writer_st.err == openport2::Err::Disconnected);
+    }
+}
+
+void test_firmware_error_8_retires_device_handle() {
+    // M3 (Option 3A): Firmware are 8 (ERR_DEVICE_NOT_CONNECTED) must permanently retire the pipe
+    // and preserve device_code == 8 across read_vbatt_mv, blocking write_can, and stop_periodic.
+    struct TrackCloseState {
+        std::atomic<bool> pipe_closed{false};
+    };
+
+    class TrackClosePipe final : public openport2::detail::BytePipe {
+    public:
+        TrackClosePipe(
+            std::unique_ptr<openport2::detail::BytePipe> inner,
+            std::shared_ptr<TrackCloseState> state)
+            : inner_(std::move(inner)), state_(std::move(state)) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t> data) override {
+            return inner_->write_all(data);
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t> buffer,
+            std::uint32_t timeout_ms) override {
+            return inner_->read_some(buffer, timeout_ms);
+        }
+
+        void close() noexcept override {
+            state_->pipe_closed.store(true, std::memory_order_release);
+            inner_->close();
+        }
+
+    private:
+        std::unique_ptr<openport2::detail::BytePipe> inner_;
+        std::shared_ptr<TrackCloseState> state_;
+    };
+
+    const std::array<std::uint8_t, 2> payload = {0x11, 0x22};
+
+    // 1. read_vbatt_mv receives are 8.
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto state = std::make_shared<TrackCloseState>();
+        auto pipe = std::make_unique<TrackClosePipe>(fake->make_pipe(), state);
+        std::unique_ptr<openport2::Device> dev;
+        CHECK(openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev).ok());
+        if (dev) {
+            fake->set_next_error(8);
+            std::uint32_t mv = 0U;
+            const openport2::Status st = dev->read_vbatt_mv(mv);
+            CHECK(st.err == openport2::Err::Disconnected);
+            CHECK(st.device_code == 8);
+            CHECK(state->pipe_closed.load(std::memory_order_acquire));
+
+            std::array<openport2::RxFrame, 4> rx{};
+            std::size_t count = 0U;
+            CHECK(dev->read_can(rx, count, 0U).err == openport2::Err::Disconnected);
+            CHECK(dev->write_can(0x200U, payload, 0U, openport2::TxFlags::None).err ==
+                  openport2::Err::Disconnected);
+            dev->close();
+        }
+    }
+
+    // 2. Blocking write_can receives are 8.
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto state = std::make_shared<TrackCloseState>();
+        auto pipe = std::make_unique<TrackClosePipe>(fake->make_pipe(), state);
+        std::unique_ptr<openport2::Device> dev;
+        CHECK(openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev).ok());
+        if (dev) {
+            fake->set_next_error(8);
+            const openport2::Status st =
+                dev->write_can(0x740U, payload, 100U, openport2::TxFlags::None);
+            CHECK(st.err == openport2::Err::Disconnected);
+            CHECK(st.device_code == 8);
+            CHECK(state->pipe_closed.load(std::memory_order_acquire));
+
+            std::array<openport2::RxFrame, 4> rx{};
+            std::size_t count = 0U;
+            CHECK(dev->read_can(rx, count, 0U).err == openport2::Err::Disconnected);
+            CHECK(dev->write_can(0x200U, payload, 0U, openport2::TxFlags::None).err ==
+                  openport2::Err::Disconnected);
+            dev->close();
+        }
+    }
+
+    // 3. stop_periodic receives are 8 (and non-8 error on unknown ID must NOT retire pipe).
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto state = std::make_shared<TrackCloseState>();
+        auto pipe = std::make_unique<TrackClosePipe>(fake->make_pipe(), state);
+        std::unique_ptr<openport2::Device> dev;
+        CHECK(openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev).ok());
+        if (dev) {
+            // Unknown periodic ID returns are 23 -> device stays open and healthy.
+            dev->stop_periodic(9999U);
+            CHECK(!state->pipe_closed.load(std::memory_order_acquire));
+
+            std::uint32_t msg_id = 0U;
+            CHECK(dev->start_periodic(0x200U, payload, 20U, openport2::TxFlags::None, msg_id).ok());
+            fake->set_next_error(8);
+            dev->stop_periodic(msg_id);
+            CHECK(state->pipe_closed.load(std::memory_order_acquire));
+
+            std::array<openport2::RxFrame, 4> rx{};
+            std::size_t count = 0U;
+            CHECK(dev->read_can(rx, count, 0U).err == openport2::Err::Disconnected);
+            CHECK(dev->write_can(0x200U, payload, 0U, openport2::TxFlags::None).err ==
+                  openport2::Err::Disconnected);
+            dev->close();
+        }
+    }
+}
+
+void test_empty_ari_retries_and_fails_while_bare_version_succeeds() {
+    // M7: Empty ari replies ("ari\r\n" and "ari main code version : \r\n") retry once and fail
+    // with Err::ProtocolError, while non-empty "ari 1.17.4877\r\n" succeeds.
+    class CustomAtiReplyPipe final : public openport2::detail::BytePipe {
+    public:
+        CustomAtiReplyPipe(
+            std::shared_ptr<openport2::test::FakeOpenPortDevice> fake,
+            std::unique_ptr<openport2::detail::BytePipe> inner,
+            std::vector<std::string> ati_replies,
+            std::shared_ptr<std::atomic<int>> ati_count)
+            : fake_(std::move(fake)),
+              inner_(std::move(inner)),
+              ati_replies_(std::move(ati_replies)),
+              ati_count_(std::move(ati_count)) {}
+
+        openport2::Status write_all(std::span<const std::uint8_t> data) override {
+            const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+            if (text.find("ati") != std::string_view::npos) {
+                const int idx = ati_count_->fetch_add(1, std::memory_order_acq_rel);
+                if (idx >= 0 && static_cast<std::size_t>(idx) < ati_replies_.size()) {
+                    const std::string& reply = ati_replies_[static_cast<std::size_t>(idx)];
+                    fake_->inject_raw_bytes(std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t*>(reply.data()),
+                        reply.size()));
+                    return openport2::Status::success();
+                }
+            }
+            return inner_->write_all(data);
+        }
+
+        openport2::detail::PipeReadResult read_some(
+            std::span<std::uint8_t> buffer,
+            std::uint32_t timeout_ms) override {
+            return inner_->read_some(buffer, timeout_ms);
+        }
+
+        void close() noexcept override { inner_->close(); }
+
+    private:
+        std::shared_ptr<openport2::test::FakeOpenPortDevice> fake_;
+        std::unique_ptr<openport2::detail::BytePipe> inner_;
+        std::vector<std::string> ati_replies_;
+        std::shared_ptr<std::atomic<int>> ati_count_;
+    };
+
+    // 1. Bare "ari\r\n" retries once and fails with ProtocolError.
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto ati_count = std::make_shared<std::atomic<int>>(0);
+        auto pipe = std::make_unique<CustomAtiReplyPipe>(
+            fake,
+            fake->make_pipe(),
+            std::vector<std::string>{"ari\r\n", "ari\r\n"},
+            ati_count);
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev);
+        CHECK(st.err == openport2::Err::ProtocolError);
+        CHECK(dev == nullptr);
+        CHECK(ati_count->load(std::memory_order_acquire) == 2);
+    }
+
+    // 2. "ari main code version : \r\n" (empty version) retries once and fails with ProtocolError.
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        fake->set_firmware_version("");
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_pipe(fake->make_pipe(), "Fake", 500'000U, dev);
+        CHECK(st.err == openport2::Err::ProtocolError);
+        CHECK(dev == nullptr);
+        int ati_seen = 0;
+        for (const std::string& cmd : fake->command_history()) {
+            if (cmd == "ati") {
+                ++ati_seen;
+            }
+        }
+        CHECK(ati_seen == 2);
+    }
+
+    // 3. First attempt empty "ari\r\n", retry returns "ari 1.17.4877\r\n" -> succeeds.
+    {
+        auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+        auto ati_count = std::make_shared<std::atomic<int>>(0);
+        auto pipe = std::make_unique<CustomAtiReplyPipe>(
+            fake,
+            fake->make_pipe(),
+            std::vector<std::string>{"ari\r\n", "ari 1.17.4877\r\n"},
+            ati_count);
+        std::unique_ptr<openport2::Device> dev;
+        const openport2::Status st =
+            openport2::detail::open_with_pipe(std::move(pipe), "Fake", 500'000U, dev);
+        CHECK(st.ok());
+        CHECK(dev != nullptr);
+        CHECK(ati_count->load(std::memory_order_acquire) == 2);
+        if (dev) {
+            CHECK(dev->firmware_version() == "1.17.4877");
+            dev->close();
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1386,6 +2339,16 @@ int main() {
     test_auto_open_falls_back_across_ready_candidates();
     test_open_cooperative_cancel_aborts_ati_and_skips_candidates();
     test_auto_open_preserves_non_ready_guidance_when_ready_disappears();
+    test_partial_write_timeout_retires_transport();
+    test_blocking_tx_timeout_uncapped_and_overflow_safe();
+    test_unplug_after_ats5_ack_skips_dead_candidate();
+    test_init_exception_and_failed_ats5_cleanup();
+    test_reopen_sequence_stride_ignores_stale_aro();
+    test_read_can_monotonic_disconnected_after_unplug_with_buffered_frames();
+    test_cancel_during_final_ats5_returns_cancelled_and_disconnects();
+    test_contended_close_wakes_reply_waiter_and_bounds_blocked_write();
+    test_firmware_error_8_retires_device_handle();
+    test_empty_ari_retries_and_fails_while_bare_version_succeeds();
 
     if (g_failures != 0) {
         std::cerr << "openport2_device_tests: " << g_failures << " failure(s)\n";

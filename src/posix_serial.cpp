@@ -23,6 +23,96 @@ namespace {
 
 constexpr int kWriteTimeoutMs = 2000;
 
+const tcflag_t kForbiddenLFlags =
+    static_cast<tcflag_t>(ICANON) | static_cast<tcflag_t>(ECHO) |
+    static_cast<tcflag_t>(ISIG) | static_cast<tcflag_t>(IEXTEN);
+const tcflag_t kForbiddenIFlags =
+    static_cast<tcflag_t>(IXON) | static_cast<tcflag_t>(IXOFF) |
+    static_cast<tcflag_t>(IXANY) | static_cast<tcflag_t>(ISTRIP) |
+    static_cast<tcflag_t>(ICRNL) | static_cast<tcflag_t>(INLCR) |
+    static_cast<tcflag_t>(IGNCR);
+const tcflag_t kForbiddenOFlags = static_cast<tcflag_t>(OPOST);
+const tcflag_t kCSizeMask = static_cast<tcflag_t>(CSIZE);
+const tcflag_t kCs8Value = static_cast<tcflag_t>(CS8);
+const tcflag_t kForbiddenCFlags =
+    static_cast<tcflag_t>(PARENB) | static_cast<tcflag_t>(CSTOPB);
+const tcflag_t kRequiredCFlags =
+    static_cast<tcflag_t>(CLOCAL) | static_cast<tcflag_t>(CREAD);
+const tcflag_t kZeroFlag = static_cast<tcflag_t>(0);
+
+class ScopedFd {
+public:
+    ScopedFd(int fd, const posix_test::PosixOps& ops) noexcept : fd_(fd), ops_(&ops) {}
+    ~ScopedFd() { reset(); }
+
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&&) = delete;
+    ScopedFd& operator=(ScopedFd&&) = delete;
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+
+    void release() noexcept { fd_ = -1; }
+
+    void reset() noexcept {
+        if (fd_ >= 0 && ops_ != nullptr) {
+            const int rc = ops_->close_fn(fd_);
+            (void)rc;
+            fd_ = -1;
+        }
+    }
+
+private:
+    int fd_ = -1;
+    const posix_test::PosixOps* ops_ = nullptr;
+};
+
+class ScopedSerialFd {
+public:
+    ScopedSerialFd(int fd, const posix_test::PosixOps& ops) noexcept : fd_(fd), ops_(&ops) {}
+    ~ScopedSerialFd() { reset(); }
+
+    ScopedSerialFd(const ScopedSerialFd&) = delete;
+    ScopedSerialFd& operator=(const ScopedSerialFd&) = delete;
+    ScopedSerialFd(ScopedSerialFd&&) = delete;
+    ScopedSerialFd& operator=(ScopedSerialFd&&) = delete;
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+
+    void set_flock_acquired() noexcept { flock_acquired_ = true; }
+    void set_excl_acquired() noexcept { excl_acquired_ = true; }
+
+    void release() noexcept {
+        fd_ = -1;
+        flock_acquired_ = false;
+        excl_acquired_ = false;
+    }
+
+    void reset() noexcept {
+        if (fd_ >= 0 && ops_ != nullptr) {
+            if (excl_acquired_) {
+                const int excl_rc = ops_->ioctl_void_fn(fd_, TIOCNXCL);
+                (void)excl_rc;
+            }
+            if (flock_acquired_) {
+                const int flock_rc = ops_->flock_fn(fd_, LOCK_UN);
+                (void)flock_rc;
+            }
+            const int close_rc = ops_->close_fn(fd_);
+            (void)close_rc;
+            fd_ = -1;
+            flock_acquired_ = false;
+            excl_acquired_ = false;
+        }
+    }
+
+private:
+    int fd_ = -1;
+    const posix_test::PosixOps* ops_ = nullptr;
+    bool flock_acquired_ = false;
+    bool excl_acquired_ = false;
+};
+
 [[nodiscard]] std::string format_errno(std::string_view prefix, int err_num) {
     return std::string(prefix) + ": " + std::strerror(err_num) + " (errno " +
            std::to_string(err_num) + ")";
@@ -128,8 +218,10 @@ public:
             return Status::failure(Err::Disconnected, "OpenPort 2.0 serial port is closed");
         }
 
+        const int write_timeout_ms =
+            ops_.write_timeout_ms > 0 ? ops_.write_timeout_ms : kWriteTimeoutMs;
         const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(kWriteTimeoutMs);
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(write_timeout_ms);
         std::size_t offset = 0U;
 
         while (offset < data.size()) {
@@ -149,6 +241,9 @@ public:
 
             const int err = errno;
             if (err == EINTR) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return Status::failure(Err::Timeout, "OpenPort 2.0 serial write timed out");
+                }
                 continue;
             }
             if (err == EAGAIN || err == EWOULDBLOCK) {
@@ -168,12 +263,17 @@ public:
 
                 const int rc = ops_.poll_fn(fds, 2U, poll_ms);
                 if (rc < 0) {
-                    if (errno == EINTR) {
+                    const int poll_err = errno;
+                    if (poll_err == EINTR) {
+                        if (std::chrono::steady_clock::now() >= deadline) {
+                            return Status::failure(
+                                Err::Timeout, "OpenPort 2.0 serial write timed out");
+                        }
                         continue;
                     }
                     return Status::failure(
                         Err::IoError,
-                        format_errno("OpenPort 2.0 serial write poll failed", errno));
+                        format_errno("OpenPort 2.0 serial write poll failed", poll_err));
                 }
                 if (rc == 0) {
                     return Status::failure(Err::Timeout, "OpenPort 2.0 serial write timed out");
@@ -241,6 +341,9 @@ public:
 
             const int err = errno;
             if (err == EINTR) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                }
                 continue;
             }
             if (err != EAGAIN && err != EWOULDBLOCK) {
@@ -279,13 +382,17 @@ public:
 
             const int rc = ops_.poll_fn(fds, 2U, poll_ms);
             if (rc < 0) {
-                if (errno == EINTR) {
+                const int poll_err = errno;
+                if (poll_err == EINTR) {
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        return PipeReadResult{PipeReadStatus::Timeout, 0U, {}};
+                    }
                     continue;
                 }
                 return PipeReadResult{
                     PipeReadStatus::IoError,
                     0U,
-                    format_errno("OpenPort 2.0 serial poll failed", errno)};
+                    format_errno("OpenPort 2.0 serial poll failed", poll_err)};
             }
             if (rc == 0) {
                 if (std::chrono::steady_clock::now() < deadline) {
@@ -408,6 +515,8 @@ PosixOps default_posix_ops() noexcept {
     ops.cfsetospeed_fn = &default_cfsetospeed;
     ops.tcflush_fn = &default_tcflush;
     ops.pipe_fn = &default_pipe;
+    ops.make_pipe_fn = nullptr;
+    ops.write_timeout_ms = 0;
     return ops;
 }
 
@@ -418,8 +527,8 @@ Status open_posix_serial_pipe_with_ops(
     std::unique_ptr<BytePipe>& out_pipe) {
     out_pipe.reset();
 
-    const int fd = ops.open_fn(device_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
-    if (fd < 0) {
+    const int raw_fd = ops.open_fn(device_path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (raw_fd < 0) {
         const int err = errno;
         if (err == EACCES || err == EPERM) {
             return Status::failure(
@@ -443,29 +552,15 @@ Status open_posix_serial_pipe_with_ops(
             format_errno("Failed to open " + device_path, err));
     }
 
-    bool flock_acquired = false;
-    bool excl_acquired = false;
-    auto close_fd_guard = [fd, &ops, &flock_acquired, &excl_acquired]() noexcept {
-        if (excl_acquired) {
-            const int excl_rc = ops.ioctl_void_fn(fd, TIOCNXCL);
-            (void)excl_rc;
-        }
-        if (flock_acquired) {
-            const int flock_rc = ops.flock_fn(fd, LOCK_UN);
-            (void)flock_rc;
-        }
-        const int rc = ops.close_fn(fd);
-        (void)rc;
-    };
-    set_cloexec_nonblock(fd);
+    ScopedSerialFd serial_fd(raw_fd, ops);
+    set_cloexec_nonblock(serial_fd.get());
 
     int flock_rc = -1;
     do {
-        flock_rc = ops.flock_fn(fd, LOCK_EX | LOCK_NB);
+        flock_rc = ops.flock_fn(serial_fd.get(), LOCK_EX | LOCK_NB);
     } while (flock_rc != 0 && errno == EINTR);
     if (flock_rc != 0) {
         const int err = errno;
-        close_fd_guard();
         if (err == EWOULDBLOCK || err == EAGAIN) {
             return Status::failure(
                 Err::Busy,
@@ -476,11 +571,10 @@ Status open_posix_serial_pipe_with_ops(
             Err::IoError,
             format_errno("Failed to acquire advisory lock on " + device_path, err));
     }
-    flock_acquired = true;
+    serial_fd.set_flock_acquired();
 
-    if (ops.ioctl_void_fn(fd, TIOCEXCL) != 0) {
+    if (ops.ioctl_void_fn(serial_fd.get(), TIOCEXCL) != 0) {
         const int err = errno;
-        close_fd_guard();
         if (err == EBUSY) {
             return Status::failure(
                 Err::Busy,
@@ -491,54 +585,51 @@ Status open_posix_serial_pipe_with_ops(
             Err::IoError,
             format_errno("Failed to acquire exclusive lock on " + device_path, err));
     }
-    excl_acquired = true;
+    serial_fd.set_excl_acquired();
 
     struct termios tio{};
-    if (ops.tcgetattr_fn(fd, &tio) != 0) {
+    if (ops.tcgetattr_fn(serial_fd.get(), &tio) != 0) {
         const int err = errno;
-        close_fd_guard();
         return Status::failure(
             Err::IoError,
             format_errno("tcgetattr failed on " + device_path, err));
     }
 
     ::cfmakeraw(&tio);
-    tio.c_iflag &= ~static_cast<tcflag_t>(IXON | IXOFF | IXANY);
-    tio.c_cflag |= static_cast<tcflag_t>(CLOCAL | CREAD | CS8);
-    tio.c_cflag &= ~static_cast<tcflag_t>(PARENB | CSTOPB);
+    tio.c_iflag &= ~kForbiddenIFlags;
+    tio.c_oflag &= ~kForbiddenOFlags;
+    tio.c_lflag &= ~kForbiddenLFlags;
+    tio.c_cflag &= ~(kCSizeMask | kForbiddenCFlags);
+    tio.c_cflag |= (kRequiredCFlags | kCs8Value);
 #ifdef CRTSCTS
     tio.c_cflag &= ~static_cast<tcflag_t>(CRTSCTS);
 #endif
-    tio.c_cc[VMIN] = 1U;
-    tio.c_cc[VTIME] = 0U;
+    tio.c_cc[VMIN] = static_cast<cc_t>(1U);
+    tio.c_cc[VTIME] = static_cast<cc_t>(0U);
 
     if (ops.cfsetispeed_fn(&tio, static_cast<speed_t>(B115200)) != 0) {
         const int err = errno;
-        close_fd_guard();
         return Status::failure(
             Err::IoError,
             format_errno("cfsetispeed failed on " + device_path, err));
     }
     if (ops.cfsetospeed_fn(&tio, static_cast<speed_t>(B115200)) != 0) {
         const int err = errno;
-        close_fd_guard();
         return Status::failure(
             Err::IoError,
             format_errno("cfsetospeed failed on " + device_path, err));
     }
 
-    if (ops.tcsetattr_fn(fd, TCSANOW, &tio) != 0) {
+    if (ops.tcsetattr_fn(serial_fd.get(), TCSANOW, &tio) != 0) {
         const int err = errno;
-        close_fd_guard();
         return Status::failure(
             Err::IoError,
             format_errno("tcsetattr failed on " + device_path, err));
     }
 
     struct termios actual{};
-    if (ops.tcgetattr_fn(fd, &actual) != 0) {
+    if (ops.tcgetattr_fn(serial_fd.get(), &actual) != 0) {
         const int err = errno;
-        close_fd_guard();
         return Status::failure(
             Err::IoError,
             format_errno("tcgetattr verification failed on " + device_path, err));
@@ -547,38 +638,69 @@ Status open_posix_serial_pipe_with_ops(
         (::cfgetispeed(&actual) == static_cast<speed_t>(B115200)) &&
         (::cfgetospeed(&actual) == static_cast<speed_t>(B115200));
     const bool mode_ok =
-        (actual.c_lflag & static_cast<tcflag_t>(ICANON | ECHO | ISIG)) == 0U &&
-        (actual.c_iflag & static_cast<tcflag_t>(IXON | IXOFF | IXANY)) == 0U &&
-        actual.c_cc[VMIN] == 1U && actual.c_cc[VTIME] == 0U;
+        (actual.c_lflag & kForbiddenLFlags) == kZeroFlag &&
+        (actual.c_iflag & kForbiddenIFlags) == kZeroFlag &&
+        (actual.c_oflag & kForbiddenOFlags) == kZeroFlag &&
+        (actual.c_cflag & kCSizeMask) == kCs8Value &&
+        (actual.c_cflag & kForbiddenCFlags) == kZeroFlag &&
+        (actual.c_cflag & kRequiredCFlags) == kRequiredCFlags &&
+        actual.c_cc[VMIN] == static_cast<cc_t>(1U) &&
+        actual.c_cc[VTIME] == static_cast<cc_t>(0U);
     if (!speed_ok || !mode_ok) {
-        close_fd_guard();
         return Status::failure(
             Err::IoError,
             "tcsetattr failed to apply required serial settings on " + device_path);
     }
 
     int modem_bits = 0;
-    if (ops.ioctl_int_fn(fd, TIOCMGET, &modem_bits) == 0) {
+    if (ops.ioctl_int_fn(serial_fd.get(), TIOCMGET, &modem_bits) == 0) {
         modem_bits |= (TIOCM_DTR | TIOCM_RTS);
-        const int set_rc = ops.ioctl_int_fn(fd, TIOCMSET, &modem_bits);
+        const int set_rc = ops.ioctl_int_fn(serial_fd.get(), TIOCMSET, &modem_bits);
         (void)set_rc;
     }
 
-    const int flush_rc = ops.tcflush_fn(fd, TCIOFLUSH);
-    (void)flush_rc;
-
-    int wake_fds[2] = {-1, -1};
-    if (ops.pipe_fn(wake_fds) != 0) {
+    int flush_rc = -1;
+    do {
+        flush_rc = ops.tcflush_fn(serial_fd.get(), TCIOFLUSH);
+    } while (flush_rc != 0 && errno == EINTR);
+    if (flush_rc != 0) {
         const int err = errno;
-        close_fd_guard();
+        if (err == ENOENT || err == ENODEV || err == ENXIO) {
+            return Status::failure(
+                Err::NotFound,
+                format_errno("OpenPort 2.0 device disappeared during tcflush: " + device_path, err));
+        }
+        return Status::failure(
+            Err::IoError,
+            format_errno("tcflush failed on " + device_path, err));
+    }
+
+    int raw_wake_fds[2] = {-1, -1};
+    if (ops.pipe_fn(raw_wake_fds) != 0) {
+        const int err = errno;
         return Status::failure(
             Err::IoError,
             format_errno("Failed to create wakeup pipe", err));
     }
-    set_cloexec_nonblock(wake_fds[0]);
-    set_cloexec_nonblock(wake_fds[1]);
+    ScopedFd wake_read_fd(raw_wake_fds[0], ops);
+    ScopedFd wake_write_fd(raw_wake_fds[1], ops);
+    set_cloexec_nonblock(wake_read_fd.get());
+    set_cloexec_nonblock(wake_write_fd.get());
 
-    out_pipe = std::make_unique<PosixSerialPipe>(fd, wake_fds[0], wake_fds[1], ops);
+    std::unique_ptr<BytePipe> pipe;
+    if (ops.make_pipe_fn != nullptr) {
+        pipe = ops.make_pipe_fn(serial_fd.get(), wake_read_fd.get(), wake_write_fd.get(), ops);
+    } else {
+        pipe = std::make_unique<PosixSerialPipe>(
+            serial_fd.get(), wake_read_fd.get(), wake_write_fd.get(), ops);
+    }
+    if (pipe == nullptr) {
+        return Status::failure(Err::IoError, "Failed to construct OpenPort 2.0 serial pipe");
+    }
+    serial_fd.release();
+    wake_read_fd.release();
+    wake_write_fd.release();
+    out_pipe = std::move(pipe);
     return Status::success();
 }
 

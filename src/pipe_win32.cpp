@@ -126,10 +126,20 @@ struct ScopedRegKey {
     return out;
 }
 
-[[nodiscard]] bool contains_openport_vid_pid(std::string_view text) {
-    const std::string lower = to_lower_ascii(text);
-    return lower.find("vid_0403&pid_cc4d") != std::string::npos ||
-           lower.find("vid_0403&pid_cc4c") != std::string::npos;
+[[nodiscard]] bool device_id_matches_target(
+    std::string_view dev_lower,
+    std::string_view target) noexcept {
+    std::size_t pos = 0U;
+    while ((pos = dev_lower.find(target, pos)) != std::string_view::npos) {
+        const bool left_ok = (pos == 0U || dev_lower[pos - 1U] == '&');
+        const std::size_t end = pos + target.size();
+        const bool right_ok = (end == dev_lower.size() || dev_lower[end] == '&');
+        if (left_ok && right_ok) {
+            return true;
+        }
+        ++pos;
+    }
+    return false;
 }
 
 [[nodiscard]] std::wstring query_devnode_instance_id(DEVINST dev_inst) {
@@ -149,7 +159,7 @@ struct ScopedRegKey {
     DEVINST cur = dev_inst;
     for (int depth = 0; depth < 3; ++depth) {
         const std::string id = wide_to_utf8(query_devnode_instance_id(cur));
-        if (contains_openport_vid_pid(id)) {
+        if (win32_test::contains_openport_vid_pid(id)) {
             return true;
         }
         DEVINST parent = 0U;
@@ -161,7 +171,7 @@ struct ScopedRegKey {
     return false;
 }
 
-[[nodiscard]] std::string query_registry_property_utf8(
+[[nodiscard]] std::optional<std::string> query_registry_property_utf8(
     HDEVINFO dev_info,
     SP_DEVINFO_DATA& dev_data,
     DWORD prop) {
@@ -169,7 +179,7 @@ struct ScopedRegKey {
     DWORD required = 0U;
     SetupDiGetDeviceRegistryPropertyW(dev_info, &dev_data, prop, &reg_type, nullptr, 0U, &required);
     if (required == 0U) {
-        return {};
+        return std::nullopt;
     }
     std::vector<BYTE> buf(required, 0U);
     if (SetupDiGetDeviceRegistryPropertyW(
@@ -180,7 +190,7 @@ struct ScopedRegKey {
             buf.data(),
             required,
             nullptr) == FALSE) {
-        return {};
+        return std::nullopt;
     }
     if (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) {
         const auto* wstr = reinterpret_cast<const wchar_t*>(buf.data());
@@ -203,7 +213,7 @@ struct ScopedRegKey {
         }
         return joined;
     }
-    return {};
+    return std::nullopt;
 }
 
 [[nodiscard]] std::vector<std::wstring> read_dev_reg_strings(
@@ -369,15 +379,23 @@ struct WinCandidate {
                     continue;
                 }
 
-                const std::string service = to_lower_ascii(
-                    query_registry_property_utf8(dev_info.info, dev_data, SPDRP_SERVICE));
+                const auto service_opt =
+                    query_registry_property_utf8(dev_info.info, dev_data, SPDRP_SERVICE);
+                const auto route = win32_test::classify_openport_interface_service(
+                    service_opt.has_value()
+                        ? std::optional<std::string_view>(*service_opt)
+                        : std::nullopt);
+                if (!route.has_value()) {
+                    continue;
+                }
+
                 const std::string inst_id = wide_to_utf8(query_devnode_instance_id(dev_data.DevInst));
                 const std::string path_utf8 = wide_to_utf8(*path);
 
                 WinCandidate cand;
                 cand.open_path = *path;
                 cand.health = EndpointHealth::Ready;
-                if (service == "winusb") {
+                if (*route == win32_test::OpenPortInterfaceRoute::WinUsb) {
                     cand.kind = WinTransportKind::WinUsb;
                     cand.id = "winusb:" + to_lower_ascii(path_utf8);
                     cand.label = "OpenPort 2.0 (WinUSB)";
@@ -455,9 +473,12 @@ struct WinCandidate {
                  SetupDiEnumDeviceInfo(dev_info.info, idx, &dev_data) != FALSE;
                  ++idx) {
                 const std::string inst_id = wide_to_utf8(query_devnode_instance_id(dev_data.DevInst));
-                const std::string hw_ids =
+                const auto hw_ids_opt =
                     query_registry_property_utf8(dev_info.info, dev_data, SPDRP_HARDWAREID);
-                if (!contains_openport_vid_pid(inst_id) && !contains_openport_vid_pid(hw_ids)) {
+                const std::string_view hw_ids =
+                    hw_ids_opt.has_value() ? std::string_view(*hw_ids_opt) : std::string_view{};
+                if (!win32_test::contains_openport_vid_pid(inst_id) &&
+                    !win32_test::contains_openport_vid_pid(hw_ids)) {
                     continue;
                 }
 
@@ -487,9 +508,9 @@ struct WinCandidate {
                     continue;
                 }
 
-                const std::string service = to_lower_ascii(
-                    query_registry_property_utf8(dev_info.info, dev_data, SPDRP_SERVICE));
-                if (service != "winusb") {
+                const auto service_opt =
+                    query_registry_property_utf8(dev_info.info, dev_data, SPDRP_SERVICE);
+                if (!service_opt.has_value() || to_lower_ascii(*service_opt) != "winusb") {
                     continue;
                 }
 
@@ -775,6 +796,48 @@ bool devnode_instance_ids_match(std::string_view lhs, std::string_view rhs) noex
         }
     }
     return true;
+}
+
+bool contains_openport_vid_pid(std::string_view text) {
+    std::size_t start = 0U;
+    while (start <= text.size()) {
+        const std::size_t semi = text.find(';', start);
+        const std::string_view entry = (semi == std::string_view::npos)
+                                           ? text.substr(start)
+                                           : text.substr(start, semi - start);
+        const std::size_t first_sep = entry.find('\\');
+        if (first_sep != std::string_view::npos && first_sep > 0U) {
+            const std::size_t dev_start = first_sep + 1U;
+            const std::size_t second_sep = entry.find('\\', dev_start);
+            const std::string_view device_id =
+                (second_sep == std::string_view::npos)
+                    ? entry.substr(dev_start)
+                    : entry.substr(dev_start, second_sep - dev_start);
+            if (!device_id.empty()) {
+                const std::string dev_lower = to_lower_ascii(device_id);
+                if (device_id_matches_target(dev_lower, "vid_0403&pid_cc4d") ||
+                    device_id_matches_target(dev_lower, "vid_0403&pid_cc4c")) {
+                    return true;
+                }
+            }
+        }
+        if (semi == std::string_view::npos) {
+            break;
+        }
+        start = semi + 1U;
+    }
+    return false;
+}
+
+std::optional<OpenPortInterfaceRoute> classify_openport_interface_service(
+    std::optional<std::string_view> service) {
+    if (!service.has_value() || service->empty()) {
+        return std::nullopt;
+    }
+    if (to_lower_ascii(*service) == "winusb") {
+        return OpenPortInterfaceRoute::WinUsb;
+    }
+    return OpenPortInterfaceRoute::Direct;
 }
 
 std::optional<std::wstring> extract_interface_detail_path(

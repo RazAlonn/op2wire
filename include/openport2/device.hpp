@@ -123,6 +123,10 @@ class BytePipe;
     const std::atomic<bool>* cancel = nullptr);
 } // namespace detail
 
+// Handle to an open OpenPort 2.0 CAN session.
+// Err::Disconnected is always terminal for a Device handle: whether caused by USB unplug,
+// transport failure, explicit close(), or firmware status 8 (ERR_DEVICE_NOT_CONNECTED),
+// the underlying transport is permanently retired and the caller must open a new Device.
 class Device {
 public:
     ~Device();
@@ -162,6 +166,10 @@ public:
 
     [[nodiscard]] Status read_vbatt_mv(std::uint32_t& out_mv);
 
+    // Registers a periodic CAN transmission on the cable and writes its message ID to out_msg_id.
+    // Note: If this call returns Err::Timeout, the commit state on the cable is unknown (the
+    // command may have succeeded before the reply was lost). Callers that must avoid duplicate
+    // periodic transmissions should call clear_periodic() before retrying.
     [[nodiscard]] Status start_periodic(
         std::uint32_t can_id,
         std::span<const std::uint8_t> data,

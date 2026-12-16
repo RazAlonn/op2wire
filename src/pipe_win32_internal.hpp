@@ -1,6 +1,7 @@
 #pragma once
 
 #include "byte_pipe.hpp"
+#include "pipe_win32_common.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -133,7 +134,37 @@ struct WinFileIoOps {
     FnCancelIoEx cancel_io_ex = nullptr;
 };
 
+struct SerialControlOps {
+    using FnEscapeCommFunction = BOOL(WINAPI*)(HANDLE, DWORD);
+    using FnPurgeComm = BOOL(WINAPI*)(HANDLE, DWORD);
+
+    FnEscapeCommFunction escape_comm_function = nullptr;
+    FnPurgeComm purge_comm = nullptr;
+};
+
+using FnCreateEventW = HANDLE(WINAPI*)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR);
+
+struct OverlappedEvents {
+    win32::ScopedHandle cancel_ev;
+    win32::ScopedHandle read_ev;
+    win32::ScopedHandle write_ev;
+};
+
+enum class OpenPortInterfaceRoute : std::uint8_t {
+    Direct = 0U,
+    WinUsb = 1U,
+};
+
 [[nodiscard]] WinFileIoOps default_win_file_io_ops() noexcept;
+
+[[nodiscard]] Status finalize_serial_port_setup(
+    HANDLE file_handle,
+    std::string_view label,
+    SerialControlOps ops);
+
+[[nodiscard]] Status create_overlapped_events(
+    OverlappedEvents& out_events,
+    FnCreateEventW create_event_fn = nullptr);
 
 [[nodiscard]] std::unique_ptr<BytePipe> make_winusb_pipe(
     WinUsbApi api,
@@ -142,7 +173,8 @@ struct WinFileIoOps {
     WinUsbInterfaceHandle assoc_iface,
     WinUsbInterfaceHandle data_iface,
     BulkEndpoints endpoints,
-    bool start_pump);
+    bool start_pump,
+    DWORD write_timeout_ms = kWriteTimeoutMs);
 
 [[nodiscard]] Status make_winusb_pipe_and_init_rtc(
     WinUsbApi api,
@@ -171,6 +203,9 @@ struct WinFileIoOps {
 [[nodiscard]] DWORD clamp_win32_wait_timeout_ms(std::int64_t remaining_ms) noexcept;
 [[nodiscard]] bool is_blocked_driver_problem(ULONG problem) noexcept;
 [[nodiscard]] bool devnode_instance_ids_match(std::string_view lhs, std::string_view rhs) noexcept;
+[[nodiscard]] bool contains_openport_vid_pid(std::string_view text);
+[[nodiscard]] std::optional<OpenPortInterfaceRoute> classify_openport_interface_service(
+    std::optional<std::string_view> service);
 [[nodiscard]] std::optional<std::wstring> extract_interface_detail_path(
     std::span<const std::uint8_t> detail_buf);
 

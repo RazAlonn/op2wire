@@ -386,17 +386,189 @@ void test_reject_trailing_tokens_in_ascii_replies() {
         }
     }
 
-    // Free-form ari and arp remain accepted.
+    // Free-form ari and arp remain accepted (including bare/empty ari for M7 handling).
     {
         StreamDemuxer demuxer;
         std::vector<RxFrame> frames;
         std::vector<WireReply> replies;
-        const auto bytes = as_bytes("ari main code version : 1.17.4877\r\narp 5 0 extra\r\n");
+        const auto bytes = as_bytes("ari main code version : 1.17.4877\r\narp 5 0 extra\r\nari\r\nari\n");
         demuxer.feed(bytes, frames, replies);
-        CHECK(replies.size() == 2U);
-        if (replies.size() == 2U) {
+        CHECK(replies.size() == 4U);
+        if (replies.size() == 4U) {
             CHECK(replies[0].kind == ReplyKind::Version && replies[0].text == "1.17.4877");
             CHECK(replies[1].kind == ReplyKind::ParamAck);
+            CHECK(replies[2].kind == ReplyKind::Version && replies[2].text.empty());
+            CHECK(replies[3].kind == ReplyKind::Version && replies[3].text.empty());
+        }
+    }
+}
+
+void test_ar5_can_id_bounds_and_torn_record_recovery() {
+    using namespace openport2;
+    using namespace openport2::wire;
+
+    // #03: Torn zero-payload ar5 missing its 4-byte CAN ID followed by intact 0x300 frame.
+    // The torn header's body[5..8] would read 'a','r','5',0x09 (0x61723509 > 0x7FF),
+    // so it must be rejected and resynced to recover the intact 0x300 frame.
+    {
+        const std::array<std::uint8_t, 2> intact_payload = {0x11, 0x22};
+        const auto intact = make_ar5(0x00U, 0x01020304U, 0x300U, intact_payload);
+
+        // Torn ar5 prefix: header (4 bytes) + flags (1) + timestamp containing 'a' (4), missing ID.
+        std::vector<std::uint8_t> stream = {
+            static_cast<std::uint8_t>('a'),
+            static_cast<std::uint8_t>('r'),
+            static_cast<std::uint8_t>('5'),
+            9U,
+            0x00U,
+            static_cast<std::uint8_t>('a'),
+            0x02U,
+            0x03U,
+            0x04U,
+        };
+        stream.insert(stream.end(), intact.begin(), intact.end());
+
+        for (const std::size_t chunk_size : {std::size_t{1U}, std::size_t{7U}, std::size_t{64U}}) {
+            StreamDemuxer demuxer;
+            std::vector<RxFrame> frames;
+            std::vector<WireReply> replies;
+            for (std::size_t off = 0U; off < stream.size(); off += chunk_size) {
+                const std::size_t n = std::min(chunk_size, stream.size() - off);
+                demuxer.feed(std::span<const std::uint8_t>(stream.data() + off, n), frames, replies);
+            }
+            CHECK(demuxer.pending_bytes() == 0U);
+            CHECK(replies.empty());
+            CHECK(frames.size() == 1U);
+            if (frames.size() == 1U) {
+                CHECK(frames[0].can_id == 0x300U);
+                CHECK(!frames[0].is_extended);
+                CHECK(frames[0].dlc == 2U);
+                CHECK(frames[0].data[0] == 0x11U && frames[0].data[1] == 0x22U);
+            }
+        }
+    }
+
+    // #03: Exact 11-bit and 29-bit CAN ID boundary enforcement.
+    {
+        const std::array<std::uint8_t, 1> p = {0x5AU};
+        std::vector<std::uint8_t> stream;
+        auto append = [&](const std::vector<std::uint8_t>& rec) {
+            stream.insert(stream.end(), rec.begin(), rec.end());
+        };
+
+        append(make_ar5(0x00U, 1U, kMaxCan11Id, p));                     // Valid max 11-bit (0x7FF).
+        append(make_ar5(0x00U, 2U, kMaxCan11Id + 1U, p));                // Invalid 11-bit (0x800).
+        append(make_ar5(kAr5FlagExtendedId, 3U, kMaxCan29Id, p));        // Valid max 29-bit (0x1FFFFFFF).
+        append(make_ar5(kAr5FlagExtendedId, 4U, kMaxCan29Id + 1U, p));   // Invalid 29-bit (0x20000000).
+        append(make_ar5(0x00U, 5U, 0x123U, p));                          // Valid trailing frame.
+
+        StreamDemuxer demuxer;
+        std::vector<RxFrame> frames;
+        std::vector<WireReply> replies;
+        demuxer.feed(stream, frames, replies);
+
+        CHECK(demuxer.pending_bytes() == 0U);
+        CHECK(replies.empty());
+        CHECK(frames.size() == 3U);
+        if (frames.size() == 3U) {
+            CHECK(frames[0].can_id == kMaxCan11Id && !frames[0].is_extended);
+            CHECK(frames[1].can_id == kMaxCan29Id && frames[1].is_extended);
+            CHECK(frames[2].can_id == 0x123U && !frames[2].is_extended);
+        }
+    }
+}
+
+void test_interrupted_freeform_and_numeric_replies_resync_immediately() {
+    using namespace openport2;
+    using namespace openport2::wire;
+
+    // #04: Interrupted arp / ari followed by binary ar5 (no 0x0A byte) and arr reply.
+    for (const std::string_view prefix :
+         {std::string_view("arp 5"), std::string_view("ari main code version : ")}) {
+        const std::array<std::uint8_t, 2> payload = {0xAA, 0xBB}; // body_len = 11 (0x0B), no 0x0A.
+        const auto frame_rec = make_ar5(0x00U, 0x11223344U, 0x321U, payload);
+        const auto vbatt_rec = as_bytes("arr 16 12450 4\r\n");
+
+        std::vector<std::uint8_t> stream = as_bytes(prefix);
+        stream.insert(stream.end(), frame_rec.begin(), frame_rec.end());
+        stream.insert(stream.end(), vbatt_rec.begin(), vbatt_rec.end());
+
+        for (const std::size_t chunk_size : {std::size_t{1U}, std::size_t{7U}, std::size_t{64U}}) {
+            StreamDemuxer demuxer;
+            std::vector<RxFrame> frames;
+            std::vector<WireReply> replies;
+            for (std::size_t off = 0U; off < stream.size(); off += chunk_size) {
+                const std::size_t n = std::min(chunk_size, stream.size() - off);
+                demuxer.feed(std::span<const std::uint8_t>(stream.data() + off, n), frames, replies);
+            }
+
+            CHECK(demuxer.pending_bytes() == 0U);
+            CHECK(frames.size() == 1U);
+            if (frames.size() == 1U) {
+                CHECK(frames[0].can_id == 0x321U);
+                CHECK(frames[0].dlc == 2U);
+                CHECK(frames[0].data[0] == 0xAAU && frames[0].data[1] == 0xBBU);
+            }
+            CHECK(replies.size() == 1U);
+            if (replies.size() == 1U) {
+                CHECK(replies[0].kind == ReplyKind::ReadValue);
+                CHECK(replies[0].proto_or_param == 16U);
+                CHECK(replies[0].value == 12450U);
+                CHECK(replies[0].has_seq && replies[0].seq == 4U);
+            }
+        }
+    }
+
+    // #04 defense in depth: non-printable bytes inside newline-terminated ari / arp are rejected.
+    {
+        const std::array<std::string_view, 4> bad_freeform = {
+            std::string_view("ari 1.17\0bad\r\n", 14U),
+            std::string_view("arp 5 \x01\x02\r\n", 10U),
+            std::string_view("ari \x7F\r\n", 7U),
+            std::string_view("arp \x80\r\n", 7U),
+        };
+        for (const std::string_view line : bad_freeform) {
+            StreamDemuxer demuxer;
+            std::vector<RxFrame> frames;
+            std::vector<WireReply> replies;
+            demuxer.feed(
+                std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(line.data()),
+                    line.size()),
+                frames,
+                replies);
+            CHECK(frames.empty());
+            CHECK(replies.empty());
+            CHECK(demuxer.pending_bytes() == 0U);
+        }
+    }
+
+    // #05: Partial numeric reply ("aro 4") followed by complete ar5 with NO '\n' anywhere in stream.
+    {
+        const std::array<std::uint8_t, 2> payload = {0xDE, 0xAD}; // body_len = 11 (0x0B), no 0x0A.
+        const auto frame_rec = make_ar5(0x00U, 0x01020304U, 0x444U, payload);
+
+        std::vector<std::uint8_t> stream = as_bytes("aro 4");
+        stream.insert(stream.end(), frame_rec.begin(), frame_rec.end());
+
+        for (const std::size_t chunk_size :
+             {std::size_t{1U}, std::size_t{7U}, std::size_t{64U}, std::size_t{512U}}) {
+            StreamDemuxer demuxer;
+            std::vector<RxFrame> frames;
+            std::vector<WireReply> replies;
+            for (std::size_t off = 0U; off < stream.size(); off += chunk_size) {
+                const std::size_t n = std::min(chunk_size, stream.size() - off);
+                demuxer.feed(std::span<const std::uint8_t>(stream.data() + off, n), frames, replies);
+            }
+
+            CHECK(demuxer.pending_bytes() == 0U);
+            CHECK(replies.empty());
+            CHECK(frames.size() == 1U);
+            if (frames.size() == 1U) {
+                CHECK(frames[0].can_id == 0x444U);
+                CHECK(frames[0].dlc == 2U);
+                CHECK(frames[0].data[0] == 0xDEU && frames[0].data[1] == 0xADU);
+            }
         }
     }
 }
@@ -409,6 +581,8 @@ int main() {
     test_ar5_flag_bits_and_payload_hazards();
     test_demuxer_resync_after_stray_bytes_and_dlc1_frames();
     test_reject_trailing_tokens_in_ascii_replies();
+    test_ar5_can_id_bounds_and_torn_record_recovery();
+    test_interrupted_freeform_and_numeric_replies_resync_immediately();
 
     if (g_failures != 0) {
         std::cerr << "openport2_wire_tests: " << g_failures << " failure(s)\n";

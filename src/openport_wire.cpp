@@ -104,6 +104,25 @@ template <typename Int>
     }
 }
 
+[[nodiscard]] bool is_freeform_ascii_tag(std::uint8_t third_byte) noexcept {
+    return third_byte == static_cast<std::uint8_t>('i') ||
+           third_byte == static_cast<std::uint8_t>('p');
+}
+
+[[nodiscard]] bool is_allowed_numeric_reply_byte(std::uint8_t byte) noexcept {
+    return (byte >= static_cast<std::uint8_t>('0') && byte <= static_cast<std::uint8_t>('9')) ||
+           byte == static_cast<std::uint8_t>(' ') ||
+           byte == static_cast<std::uint8_t>('\t') ||
+           byte == static_cast<std::uint8_t>('\r') ||
+           byte == static_cast<std::uint8_t>('-');
+}
+
+[[nodiscard]] bool is_allowed_freeform_reply_byte(std::uint8_t byte) noexcept {
+    return (byte >= 0x20U && byte <= 0x7EU) ||
+           byte == static_cast<std::uint8_t>('\t') ||
+           byte == static_cast<std::uint8_t>('\r');
+}
+
 [[nodiscard]] bool is_ascii_reply_delim(std::uint8_t byte) noexcept {
     return byte == static_cast<std::uint8_t>(' ') ||
            byte == static_cast<std::uint8_t>('\t') ||
@@ -115,6 +134,11 @@ template <typename Int>
     line = trim_ws(line);
     if (line.empty()) {
         return std::nullopt;
+    }
+    for (const char ch : line) {
+        if (!is_allowed_freeform_reply_byte(static_cast<std::uint8_t>(ch))) {
+            return std::nullopt;
+        }
     }
 
     std::string_view rest = line;
@@ -467,14 +491,23 @@ void StreamDemuxer::feed(
             if (body_len >= kAr5MinCanBodyBytes && body_len <= kAr5MaxCanBodyBytes) {
                 const std::uint8_t flags = body[0];
                 if ((flags & kAr5FlagSuppress) == 0U) {
+                    const bool is_extended = (flags & kAr5FlagExtendedId) != 0U;
+                    const std::uint32_t can_id = read_be32(body + 5U);
+                    const std::uint32_t max_id = is_extended ? kMaxCan29Id : kMaxCan11Id;
+                    if (can_id > max_id) {
+                        const auto* next_a =
+                            std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));
+                        read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());
+                        continue;
+                    }
                     RxFrame frame;
                     frame.timestamp_us = read_be32(body + 1U);
-                    frame.can_id = read_be32(body + 5U);
+                    frame.can_id = can_id;
                     frame.dlc = static_cast<std::uint8_t>(body_len - kAr5MinCanBodyBytes);
                     for (std::size_t i = 0U; i < frame.dlc; ++i) {
                         frame.data[i] = body[kAr5MinCanBodyBytes + i];
                     }
-                    frame.is_extended = (flags & kAr5FlagExtendedId) != 0U;
+                    frame.is_extended = is_extended;
                     frame.is_tx_echo = (flags & kAr5FlagTxEcho) != 0U;
                     out_frames.push_back(frame);
                 }
@@ -502,10 +535,34 @@ void StreamDemuxer::feed(
             continue;
         }
 
-        // ASCII reply line delimited by '\n'.
+        // ASCII reply line delimited by '\n'. Validate bytes eagerly so an interrupted ASCII
+        // reply followed by binary ar5 data or another reply resynchronizes immediately.
+        const bool freeform = is_freeform_ascii_tag(data[2]);
         const std::size_t search_len = std::min(avail, kMaxAsciiLineBytes + 1U);
-        const auto* nl = std::find(data, data + search_len, static_cast<std::uint8_t>('\n'));
-        if (nl == data + search_len) {
+        const std::uint8_t* nl = nullptr;
+        bool illegal_byte = false;
+        for (std::size_t i = 3U; i < search_len; ++i) {
+            const std::uint8_t b = data[i];
+            if (b == static_cast<std::uint8_t>('\n')) {
+                nl = data + i;
+                break;
+            }
+            const bool byte_ok =
+                freeform ? is_allowed_freeform_reply_byte(b) : is_allowed_numeric_reply_byte(b);
+            if (!byte_ok) {
+                illegal_byte = true;
+                break;
+            }
+        }
+
+        if (illegal_byte) {
+            const auto* next_a =
+                std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));
+            read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());
+            continue;
+        }
+
+        if (nl == nullptr) {
             if (avail > kMaxAsciiLineBytes) {
                 const auto* next_a =
                     std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));

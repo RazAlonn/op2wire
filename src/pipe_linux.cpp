@@ -1,5 +1,6 @@
 #include "byte_pipe.hpp"
 #include "posix_serial.hpp"
+#include "posix_serial_internal.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -51,18 +52,26 @@ namespace {
     return to_lower_trimmed(line);
 }
 
-[[nodiscard]] bool matches_openport_sysfs(const std::filesystem::path& tty_entry) {
+int default_access(const char* path, int mode) noexcept {
+    return ::access(path, mode);
+}
+
+[[nodiscard]] std::optional<std::string> matches_openport_sysfs(
+    const std::filesystem::path& tty_entry) {
     std::error_code ec;
     std::filesystem::path cur = std::filesystem::canonical(tty_entry / "device", ec);
     if (ec) {
-        return false;
+        return std::nullopt;
     }
 
     for (int depth = 0; depth < 4; ++depth) {
         const auto vid = read_sysfs_line(cur / "idVendor");
         const auto pid = read_sysfs_line(cur / "idProduct");
         if (vid.has_value() && pid.has_value()) {
-            return *vid == "0403" && (*pid == "cc4d" || *pid == "cc4c");
+            if (*vid == "0403" && (*pid == "cc4d" || *pid == "cc4c")) {
+                return pid;
+            }
+            return std::nullopt;
         }
         const std::filesystem::path parent = cur.parent_path();
         if (parent.empty() || parent == cur) {
@@ -71,30 +80,39 @@ namespace {
         cur = parent;
     }
 
-    return false;
+    return std::nullopt;
 }
 
-[[nodiscard]] std::string build_permission_guidance(const std::string& dev_path) {
+[[nodiscard]] std::string build_permission_guidance(
+    const std::string& dev_path,
+    std::string_view usb_pid = "cc4d") {
+    const std::string_view pid = usb_pid.empty() ? std::string_view("cc4d") : usb_pid;
     return "Permission denied for " + dev_path +
            ". Add your user to the dialout group (sudo usermod -aG dialout $USER, then re-login) "
-           "or add a udev rule for USB 0403:cc4d.";
+           "or add a udev rule for USB 0403:" +
+           std::string(pid) + ".";
 }
 
 struct LinuxCandidate {
     std::string id;
     std::string label;
     std::string path;
+    std::string usb_pid;
     EndpointHealth health = EndpointHealth::Ready;
     std::string guidance;
 };
 
-[[nodiscard]] std::vector<LinuxCandidate> enumerate_linux_candidates() {
+[[nodiscard]] std::vector<LinuxCandidate> enumerate_linux_candidates(
+    const linux_test::DiscoveryOps& ops) {
     std::vector<LinuxCandidate> results;
     std::error_code ec;
-    const std::filesystem::path sys_tty("/sys/class/tty");
+    const std::filesystem::path sys_tty(ops.sys_tty_dir);
     if (!std::filesystem::exists(sys_tty, ec) || ec) {
         return results;
     }
+
+    const auto access_fn = ops.access_fn != nullptr ? ops.access_fn : &default_access;
+    const std::filesystem::path dev_root(ops.dev_dir);
 
     for (const auto& entry : std::filesystem::directory_iterator(sys_tty, ec)) {
         if (ec) {
@@ -104,11 +122,12 @@ struct LinuxCandidate {
         if (!name.starts_with("ttyACM")) {
             continue;
         }
-        if (!matches_openport_sysfs(entry.path())) {
+        const auto matched_pid = matches_openport_sysfs(entry.path());
+        if (!matched_pid.has_value()) {
             continue;
         }
 
-        const std::string dev_path = "/dev/" + name;
+        const std::string dev_path = (dev_root / name).lexically_normal().string();
         if (!std::filesystem::exists(dev_path, ec) || ec) {
             ec.clear();
             continue;
@@ -118,11 +137,17 @@ struct LinuxCandidate {
         cand.id = "linux-serial:" + dev_path;
         cand.label = "OpenPort 2.0 (" + name + ")";
         cand.path = dev_path;
+        cand.usb_pid = *matched_pid;
 
-        if (::access(dev_path.c_str(), R_OK | W_OK) != 0) {
-            if (errno == EACCES || errno == EPERM) {
+        if (access_fn(dev_path.c_str(), R_OK | W_OK) != 0) {
+            const int err = errno;
+            if (err == EACCES || err == EPERM) {
                 cand.health = EndpointHealth::PermissionDenied;
-                cand.guidance = build_permission_guidance(dev_path);
+                cand.guidance = build_permission_guidance(dev_path, cand.usb_pid);
+            } else {
+                // Skip vanished (ENOENT/ENODEV/ENXIO) or unreadable (e.g. EIO) nodes
+                // rather than misclassifying them as Ready.
+                continue;
             }
         }
 
@@ -137,11 +162,7 @@ struct LinuxCandidate {
     return results;
 }
 
-} // namespace
-
-ProbeResult platform_probe() {
-    const std::vector<LinuxCandidate> candidates = enumerate_linux_candidates();
-
+[[nodiscard]] ProbeResult build_probe_result(const std::vector<LinuxCandidate>& candidates) {
     ProbeResult result;
     result.endpoints.reserve(candidates.size());
 
@@ -174,6 +195,21 @@ ProbeResult platform_probe() {
     return result;
 }
 
+} // namespace
+
+namespace linux_test {
+
+ProbeResult probe_with_ops(const DiscoveryOps& ops) {
+    return build_probe_result(enumerate_linux_candidates(ops));
+}
+
+} // namespace linux_test
+
+ProbeResult platform_probe() {
+    const linux_test::DiscoveryOps ops;
+    return build_probe_result(enumerate_linux_candidates(ops));
+}
+
 Status platform_open_pipe(
     std::string_view endpoint_id,
     std::unique_ptr<BytePipe>& out_pipe,
@@ -181,7 +217,8 @@ Status platform_open_pipe(
     out_pipe.reset();
     out_label.clear();
 
-    const std::vector<LinuxCandidate> candidates = enumerate_linux_candidates();
+    const linux_test::DiscoveryOps ops;
+    const std::vector<LinuxCandidate> candidates = enumerate_linux_candidates(ops);
     if (candidates.empty()) {
         return Status::failure(
             Err::NotFound,
@@ -215,7 +252,9 @@ Status platform_open_pipe(
     }
 
     const std::string perm_guidance =
-        chosen->guidance.empty() ? build_permission_guidance(chosen->path) : chosen->guidance;
+        chosen->guidance.empty()
+            ? build_permission_guidance(chosen->path, chosen->usb_pid)
+            : chosen->guidance;
 
     const Status st = open_posix_serial_pipe(chosen->path, perm_guidance, out_pipe);
     if (st.ok()) {

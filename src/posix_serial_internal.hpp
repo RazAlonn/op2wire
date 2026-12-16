@@ -27,6 +27,12 @@ struct PosixOps {
     int (*cfsetospeed_fn)(struct termios* tio, speed_t speed) noexcept = nullptr;
     int (*tcflush_fn)(int fd, int queue_selector) noexcept = nullptr;
     int (*pipe_fn)(int fds[2]) noexcept = nullptr;
+    std::unique_ptr<BytePipe> (*make_pipe_fn)(
+        int fd,
+        int wake_read_fd,
+        int wake_write_fd,
+        const PosixOps& ops) = nullptr;
+    int write_timeout_ms = 0;
 };
 
 [[nodiscard]] PosixOps default_posix_ops() noexcept;
@@ -38,3 +44,24 @@ struct PosixOps {
     std::unique_ptr<BytePipe>& out_pipe);
 
 } // namespace openport2::detail::posix_test
+
+#if defined(__linux__)
+namespace openport2::detail::linux_test {
+
+struct DiscoveryOps {
+    std::string sys_tty_dir = "/sys/class/tty";
+    std::string dev_dir = "/dev";
+    int (*access_fn)(const char* path, int mode) noexcept = nullptr;
+};
+
+[[nodiscard]] ProbeResult probe_with_ops(const DiscoveryOps& ops);
+
+} // namespace openport2::detail::linux_test
+#endif
+
+namespace openport2::detail::macos_test {
+
+using AccessFn = int (*)(const char* path, int mode) noexcept;
+void set_access_fn(AccessFn fn) noexcept;
+
+} // namespace openport2::detail::macos_test

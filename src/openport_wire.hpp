@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -15,6 +16,17 @@ inline constexpr std::uint32_t kPassFilterType = 1U;
 inline constexpr std::uint32_t kConfigLoopback = 3U;
 inline constexpr std::uint32_t kVbattParamId = 16U;
 inline constexpr std::uint32_t kAsyncTxTimeoutUs = 50'000U;
+inline constexpr std::uint32_t kTxReplyMarginMs = 200U;
+inline constexpr std::uint32_t kMaxCan11Id = 0x7FFU;
+inline constexpr std::uint32_t kMaxCan29Id = 0x1FFFFFFFU;
+
+[[nodiscard]] constexpr std::uint32_t compute_tx_reply_wait_ms(std::uint32_t timeout_ms) noexcept {
+    const std::uint64_t wait_ms =
+        static_cast<std::uint64_t>(timeout_ms) + static_cast<std::uint64_t>(kTxReplyMarginMs);
+    return wait_ms > std::numeric_limits<std::uint32_t>::max()
+               ? std::numeric_limits<std::uint32_t>::max()
+               : static_cast<std::uint32_t>(wait_ms);
+}
 
 // OpenPort 2.0 ar5 binary RX record flag bits.
 inline constexpr std::uint8_t kAr5FlagExtendedId = 0x02U;
@@ -24,6 +36,7 @@ inline constexpr std::uint8_t kAr5FlagTxEcho = 0x20U;
 class SequenceCounter {
 public:
     SequenceCounter() = default;
+    explicit SequenceCounter(std::uint16_t seed) noexcept : current_(seed) {}
 
     [[nodiscard]] std::uint16_t next() noexcept {
         if (current_ == 0xFFFFU) {

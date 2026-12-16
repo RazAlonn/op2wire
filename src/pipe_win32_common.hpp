@@ -93,6 +93,7 @@ struct ScopedHandle {
             "Close other tuning or diagnostic apps using the OpenPort 2.0 cable and try again.");
     case ERROR_FILE_NOT_FOUND:
     case ERROR_PATH_NOT_FOUND:
+    case ERROR_NO_SUCH_DEVICE:
     case ERROR_DEV_NOT_EXIST:
     case ERROR_DEVICE_NOT_CONNECTED:
         return Status::failure(

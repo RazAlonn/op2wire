@@ -1,5 +1,6 @@
 #include "byte_pipe.hpp"
 #include "posix_serial.hpp"
+#include "posix_serial_internal.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -7,6 +8,7 @@
 #include <IOKit/usb/IOUSBLib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <optional>
@@ -23,6 +25,16 @@ namespace {
 constexpr std::int32_t kOpenPortVid = 0x0403;
 constexpr std::int32_t kOpenPortPidMain = 0xCC4D;
 constexpr std::int32_t kOpenPortPidAlt = 0xCC4C;
+
+std::atomic<macos_test::AccessFn> g_access_fn{nullptr};
+
+int call_access(const char* path, int mode) noexcept {
+    const auto fn = g_access_fn.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        return fn(path, mode);
+    }
+    return ::access(path, mode);
+}
 
 struct ScopedIoObject {
     io_object_t obj = 0U;
@@ -114,25 +126,38 @@ struct MacCandidate {
     std::string guidance;
 };
 
-[[nodiscard]] std::vector<MacCandidate> enumerate_mac_candidates() {
-    std::vector<MacCandidate> results;
+struct MacEnumerationResult {
+    std::vector<MacCandidate> candidates;
+    bool scan_failed = false;
+    std::string error_detail;
+};
+
+[[nodiscard]] MacEnumerationResult enumerate_mac_candidates() {
+    MacEnumerationResult scan;
 
     CFMutableDictionaryRef matching = IOServiceMatching(kIOSerialBSDServiceValue);
     if (matching == nullptr) {
-        return results;
+        scan.scan_failed = true;
+        scan.error_detail = "IOServiceMatching failed for macOS serial devices";
+        return scan;
     }
 
     io_iterator_t raw_iter = 0U;
     const kern_return_t kr = IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &raw_iter);
     if (kr != KERN_SUCCESS) {
-        return results;
+        scan.scan_failed = true;
+        scan.error_detail =
+            "IOServiceGetMatchingServices failed with kern_return_t " + std::to_string(kr);
+        return scan;
     }
     const ScopedIoObject iter(raw_iter);
 
     const ScopedCfRef callout_key(
         CFStringCreateWithCString(kCFAllocatorDefault, kIOCalloutDeviceKey, kCFStringEncodingUTF8));
     if (callout_key.ref == nullptr) {
-        return results;
+        scan.scan_failed = true;
+        scan.error_detail = "Failed to create CoreFoundation key for macOS serial enumeration";
+        return scan;
     }
 
     constexpr int kMaxIteratorRetries = 4;
@@ -143,7 +168,7 @@ struct MacCandidate {
             const ScopedIoObject service(IOIteratorNext(iter.obj));
             if (service.obj == 0U) {
                 if (IOIteratorIsValid(iter.obj) == FALSE) {
-                    results.clear();
+                    scan.candidates.clear();
                     IOIteratorReset(iter.obj);
                     invalidated = true;
                 }
@@ -174,19 +199,20 @@ struct MacCandidate {
             cand.label = "OpenPort 2.0 (" + basename_of(*callout_path) + ")";
             cand.path = *callout_path;
 
-            if (::access(cand.path.c_str(), R_OK | W_OK) != 0) {
+            if (call_access(cand.path.c_str(), R_OK | W_OK) != 0) {
                 const int err = errno;
-                if (err == ENOENT) {
-                    continue;
-                }
                 if (err == EACCES || err == EPERM) {
                     cand.health = EndpointHealth::PermissionDenied;
                     cand.guidance = "Grant read/write access to " + cand.path +
                                     " or check macOS USB accessory permissions.";
+                } else {
+                    // Skip vanished (ENOENT/ENODEV/ENXIO) or unreadable (e.g. EIO) nodes
+                    // rather than misclassifying them as Ready.
+                    continue;
                 }
             }
 
-            results.push_back(std::move(cand));
+            scan.candidates.push_back(std::move(cand));
         }
 
         if (!invalidated) {
@@ -195,24 +221,40 @@ struct MacCandidate {
     }
 
     std::sort(
-        results.begin(),
-        results.end(),
+        scan.candidates.begin(),
+        scan.candidates.end(),
         [](const MacCandidate& lhs, const MacCandidate& rhs) { return lhs.id < rhs.id; });
 
-    return results;
+    return scan;
 }
 
 } // namespace
 
+namespace macos_test {
+
+void set_access_fn(AccessFn fn) noexcept {
+    g_access_fn.store(fn, std::memory_order_release);
+}
+
+} // namespace macos_test
+
 ProbeResult platform_probe() {
-    const std::vector<MacCandidate> candidates = enumerate_mac_candidates();
+    const MacEnumerationResult scan = enumerate_mac_candidates();
 
     ProbeResult result;
-    result.endpoints.reserve(candidates.size());
+    if (scan.scan_failed) {
+        result.summary = ProbeSummary::NotFound;
+        result.guidance =
+            "macOS IOKit serial device enumeration failed (" + scan.error_detail +
+            "). Check macOS USB/IOKit permissions or retry.";
+        return result;
+    }
+
+    result.endpoints.reserve(scan.candidates.size());
 
     bool has_ready = false;
     std::string denied_guidance;
-    for (const MacCandidate& cand : candidates) {
+    for (const MacCandidate& cand : scan.candidates) {
         Endpoint ep;
         ep.id = cand.id;
         ep.label = cand.label;
@@ -246,8 +288,14 @@ Status platform_open_pipe(
     out_pipe.reset();
     out_label.clear();
 
-    const std::vector<MacCandidate> candidates = enumerate_mac_candidates();
-    if (candidates.empty()) {
+    const MacEnumerationResult scan = enumerate_mac_candidates();
+    if (scan.scan_failed) {
+        return Status::failure(
+            Err::IoError,
+            "Failed to enumerate macOS OpenPort 2.0 devices: " + scan.error_detail,
+            "macOS IOKit serial device enumeration failed. Check macOS USB/IOKit permissions or retry.");
+    }
+    if (scan.candidates.empty()) {
         return Status::failure(
             Err::NotFound,
             "No OpenPort 2.0 device found",
@@ -256,7 +304,7 @@ Status platform_open_pipe(
 
     const MacCandidate* chosen = nullptr;
     if (!endpoint_id.empty()) {
-        for (const MacCandidate& cand : candidates) {
+        for (const MacCandidate& cand : scan.candidates) {
             if (cand.id == endpoint_id) {
                 chosen = &cand;
                 break;
@@ -268,14 +316,14 @@ Status platform_open_pipe(
                 "Requested OpenPort 2.0 endpoint was not found: " + std::string(endpoint_id));
         }
     } else {
-        for (const MacCandidate& cand : candidates) {
+        for (const MacCandidate& cand : scan.candidates) {
             if (cand.health == EndpointHealth::Ready) {
                 chosen = &cand;
                 break;
             }
         }
         if (chosen == nullptr) {
-            chosen = &candidates.front();
+            chosen = &scan.candidates.front();
         }
     }
 

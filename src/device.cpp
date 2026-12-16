@@ -3,12 +3,14 @@
 #include "byte_pipe.hpp"
 #include "openport_wire.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -25,12 +27,30 @@ constexpr std::uint32_t kCancelWaitSliceMs = 25U;
 constexpr std::uint32_t kIdentifyFirstTimeoutMs = 500U;
 constexpr std::uint32_t kDefaultCmdTimeoutMs = 1000U;
 constexpr std::uint32_t kCloseCmdTimeoutMs = 150U;
-constexpr std::uint32_t kTxReplyMarginMs = 200U;
 constexpr std::size_t kMaxRxQueueFrames = 4096U;
-constexpr std::uint32_t kMaxCan11Id = 0x7FFU;
-constexpr std::uint32_t kMaxCan29Id = 0x1FFFFFFFU;
+constexpr std::uint32_t kSeqSeedStride = 257U;
 constexpr std::uint32_t kValidTxFlagsMask =
     static_cast<std::uint32_t>(TxFlags::PadTo8 | TxFlags::Can29Bit);
+
+[[nodiscard]] std::uint16_t next_initial_seq_seed() noexcept {
+    static std::atomic<std::uint32_t> g_seed_counter{0U};
+    const std::uint32_t raw = g_seed_counter.fetch_add(kSeqSeedStride, std::memory_order_relaxed);
+    return static_cast<std::uint16_t>((raw % 65535U) + 1U);
+}
+
+[[nodiscard]] std::chrono::steady_clock::time_point compute_deadline(
+    std::uint32_t timeout_ms) noexcept {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    const auto wait =
+        std::chrono::milliseconds(static_cast<std::chrono::milliseconds::rep>(timeout_ms));
+    const auto max_tp = Clock::time_point::max();
+    if (now >= Clock::time_point{} &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(max_tp - now) <= wait) {
+        return max_tp;
+    }
+    return now + wait;
+}
 
 [[nodiscard]] Status validate_can_tx_args(
     std::uint32_t can_id,
@@ -42,12 +62,12 @@ constexpr std::uint32_t kValidTxFlagsMask =
     if ((static_cast<std::uint32_t>(flags) & ~kValidTxFlagsMask) != 0U) {
         return Status::failure(Err::InvalidArgument, "Invalid CAN TX flags");
     }
-    if (!has_flag(flags, TxFlags::Can29Bit) && can_id > kMaxCan11Id) {
+    if (!has_flag(flags, TxFlags::Can29Bit) && can_id > wire::kMaxCan11Id) {
         return Status::failure(
             Err::InvalidArgument,
             "11-bit CAN ID exceeds 0x7FF (set TxFlags::Can29Bit for 29-bit IDs)");
     }
-    if (can_id > kMaxCan29Id) {
+    if (can_id > wire::kMaxCan29Id) {
         return Status::failure(Err::InvalidArgument, "CAN ID exceeds 29-bit range");
     }
     return Status::success();
@@ -155,17 +175,43 @@ struct Device::Impl {
     };
 
     Impl(std::unique_ptr<detail::BytePipe> pipe_in, std::string label_in)
-        : pipe_(std::move(pipe_in)), label_(std::move(label_in)) {}
+        : pipe_(std::move(pipe_in)), label_(std::move(label_in)), seq_(next_initial_seq_seed()) {}
 
-    ~Impl() { shutdown(true); }
+    ~Impl() { shutdown(is_can_connected()); }
 
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
     Impl(Impl&&) = delete;
     Impl& operator=(Impl&&) = delete;
 
+    [[nodiscard]] bool is_can_connected() noexcept {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return can_connected_;
+    }
+
     void start_reader() {
         reader_thread_ = std::thread([this] { reader_loop(); });
+    }
+
+    void retire_transport(Err err, std::string_view detail) {
+        stop_requested_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            mark_disconnected_locked(err, detail);
+        }
+        rx_cv_.notify_all();
+        reply_cv_.notify_all();
+        if (pipe_ != nullptr) {
+            pipe_->close();
+        }
+    }
+
+    [[nodiscard]] Status handle_device_error(std::int32_t code) {
+        const Status st = map_device_error(code);
+        if (st.err == Err::Disconnected) {
+            retire_transport(Err::Disconnected, st.detail);
+        }
+        return st;
     }
 
     void mark_disconnected_locked(Err err, std::string_view reason) {
@@ -201,7 +247,7 @@ struct Device::Impl {
     }
 
     [[nodiscard]] Status disconnected_status_locked() const {
-        const Err code = closed_ ? Err::Disconnected : terminal_err_;
+        const Err code = (closed_ || closing_) ? Err::Disconnected : terminal_err_;
         const std::string msg =
             disconnect_detail_.empty()
                 ? (code == Err::IoError ? "OpenPort 2.0 I/O error" : "OpenPort 2.0 disconnected")
@@ -246,7 +292,7 @@ struct Device::Impl {
                         if (closed_ || disconnected_) {
                             return;
                         }
-                        if (rx_enabled_) {
+                        if (rx_enabled_ && !closing_) {
                             for (const RxFrame& frame : frames) {
                                 if (rx_queue_.size() >= kMaxRxQueueFrames) {
                                     rx_queue_.pop_front();
@@ -331,13 +377,17 @@ struct Device::Impl {
         std::uint16_t expected_seq,
         std::uint32_t timeout_ms,
         wire::WireReply& out_reply,
-        const std::atomic<bool>* cancel = nullptr) {
+        const std::atomic<bool>* cancel = nullptr,
+        bool allow_during_close = false) {
         if (is_cancelled(cancel)) {
             return cancelled_status();
         }
+        auto is_stopped = [this, allow_during_close]() noexcept {
+            return closed_ || disconnected_ || (!allow_during_close && closing_);
+        };
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            if (closed_ || disconnected_) {
+            if (is_stopped()) {
                 return disconnected_status_locked();
             }
             pending_.active = true;
@@ -358,28 +408,18 @@ struct Device::Impl {
             throw;
         }
         if (!wr.ok()) {
-            const bool terminal = (wr.err == Err::Disconnected || wr.err == Err::IoError);
-            if (terminal) {
-                stop_requested_.store(true, std::memory_order_release);
-            }
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 pending_.active = false;
                 pending_.reply.reset();
-                if (terminal) {
-                    mark_disconnected_locked(wr.err, wr.detail);
-                }
             }
-            rx_cv_.notify_all();
-            reply_cv_.notify_all();
-            if (terminal && pipe_ != nullptr) {
-                pipe_->close();
-            }
+            retire_transport(
+                wr.err == Err::Disconnected ? Err::Disconnected : Err::IoError,
+                wr.detail);
             return wr;
         }
 
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        const auto deadline = compute_deadline(timeout_ms);
         std::optional<wire::WireReply> received;
         Status fail_status = Status::success();
         bool timed_out = false;
@@ -387,27 +427,27 @@ struct Device::Impl {
         {
             std::unique_lock<std::mutex> lock(state_mutex_);
             if (cancel == nullptr) {
-                reply_cv_.wait_until(lock, deadline, [this] {
-                    return pending_.reply.has_value() || closed_ || disconnected_;
+                reply_cv_.wait_until(lock, deadline, [this, &is_stopped] {
+                    return pending_.reply.has_value() || is_stopped();
                 });
             } else {
                 const auto slice = std::chrono::milliseconds(kCancelWaitSliceMs);
-                while (!pending_.reply.has_value() && !closed_ && !disconnected_ &&
-                       !is_cancelled(cancel)) {
+                while (!pending_.reply.has_value() && !is_stopped() && !is_cancelled(cancel)) {
                     const auto now = std::chrono::steady_clock::now();
                     if (now >= deadline) {
                         break;
                     }
-                    const auto wake_at = std::min(deadline, now + slice);
-                    reply_cv_.wait_until(lock, wake_at, [this] {
-                        return pending_.reply.has_value() || closed_ || disconnected_;
+                    const auto remaining = deadline - now;
+                    const auto wake_at = (remaining > slice) ? (now + slice) : deadline;
+                    reply_cv_.wait_until(lock, wake_at, [this, &is_stopped] {
+                        return pending_.reply.has_value() || is_stopped();
                     });
                 }
             }
 
             if (pending_.reply.has_value()) {
                 received = std::move(pending_.reply);
-            } else if (closed_ || disconnected_) {
+            } else if (is_stopped()) {
                 fail_status = disconnected_status_locked();
             } else if (is_cancelled(cancel)) {
                 fail_status = cancelled_status();
@@ -437,18 +477,18 @@ struct Device::Impl {
         if (is_cancelled(cancel)) {
             return cancelled_status();
         }
-        std::lock_guard<std::mutex> cmd_lock(cmd_mutex_);
+        std::lock_guard<std::timed_mutex> cmd_lock(cmd_mutex_);
         const std::uint16_t seq = seq_.next();
         const std::vector<std::uint8_t> bytes = build_cmd(seq);
         return transact_with_cmd_lock(bytes, false, seq, timeout_ms, out_reply, cancel);
     }
 
-    [[nodiscard]] Status expect_ok_reply(const wire::WireReply& reply) const {
+    [[nodiscard]] Status expect_ok_reply(const wire::WireReply& reply) {
         if (reply.kind == wire::ReplyKind::Ok) {
             return Status::success();
         }
         if (reply.kind == wire::ReplyKind::Error) {
-            return map_device_error(reply.error_code);
+            return handle_device_error(reply.error_code);
         }
         return Status::failure(Err::ProtocolError, "Unexpected OpenPort 2.0 reply");
     }
@@ -468,7 +508,7 @@ struct Device::Impl {
             constexpr std::array<std::uint32_t, 2> kAttemptTimeouts = {
                 kIdentifyFirstTimeoutMs,
                 kDefaultCmdTimeoutMs};
-            std::lock_guard<std::mutex> cmd_lock(cmd_mutex_);
+            std::lock_guard<std::timed_mutex> cmd_lock(cmd_mutex_);
             const std::vector<std::uint8_t> cmd = wire::build_identify();
             Status last_err = Status::success();
             bool identified = false;
@@ -488,16 +528,19 @@ struct Device::Impl {
                     return st;
                 }
                 if (reply.kind == wire::ReplyKind::Error) {
-                    last_err = map_device_error(reply.error_code);
+                    last_err = handle_device_error(reply.error_code);
                     if (last_err.err != Err::Disconnected && last_err.err != Err::Busy &&
                         has_retry && !is_cancelled(cancel)) {
                         continue;
                     }
                     return last_err;
                 }
-                if (reply.kind != wire::ReplyKind::Version) {
-                    last_err =
-                        Status::failure(Err::ProtocolError, "Unexpected reply to OpenPort 2.0 ati");
+                if (reply.kind != wire::ReplyKind::Version || reply.text.empty()) {
+                    last_err = Status::failure(
+                        Err::ProtocolError,
+                        reply.kind == wire::ReplyKind::Version
+                            ? "Empty firmware version in OpenPort 2.0 ati reply"
+                            : "Unexpected reply to OpenPort 2.0 ati");
                     if (has_retry && !is_cancelled(cancel)) {
                         continue;
                     }
@@ -546,6 +589,10 @@ struct Device::Impl {
             if (!ok.ok()) {
                 return ok;
             }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                can_connected_ = true;
+            }
         }
 
         // 4. Disable TX loopback: ats5 3 0 <seq>
@@ -565,8 +612,15 @@ struct Device::Impl {
             }
         }
 
+        if (is_cancelled(cancel)) {
+            return cancelled_status();
+        }
+
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
+            if (closed_ || closing_ || disconnected_) {
+                return disconnected_status_locked();
+            }
             rx_enabled_ = true;
         }
 
@@ -580,33 +634,40 @@ struct Device::Impl {
         }
 
         {
-            std::unique_lock<std::mutex> cmd_lock;
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            closing_ = true;
+        }
+        rx_cv_.notify_all();
+        reply_cv_.notify_all();
+
+        {
+            std::unique_lock<std::timed_mutex> cmd_lock(cmd_mutex_, std::defer_lock);
             if (send_close_cmds) {
-                cmd_lock = std::unique_lock<std::mutex>(cmd_mutex_, std::try_to_lock);
-                if (cmd_lock.owns_lock()) {
-                    bool can_send_close = false;
-                    {
-                        std::lock_guard<std::mutex> lock(state_mutex_);
-                        can_send_close = (!closed_ && !disconnected_);
-                    }
-                    if (can_send_close) {
-                        try {
+                try {
+                    if (cmd_lock.try_lock_for(std::chrono::milliseconds(kCloseCmdTimeoutMs))) {
+                        bool can_send_close = false;
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex_);
+                            can_send_close =
+                                (!closed_ && !disconnected_ && reader_thread_.joinable());
+                        }
+                        if (can_send_close) {
                             wire::WireReply ignored;
                             const std::uint16_t s1 = seq_.next();
                             const std::vector<std::uint8_t> atc = wire::build_disconnect_can(s1);
                             const Status st1 = transact_with_cmd_lock(
-                                atc, false, s1, kCloseCmdTimeoutMs, ignored);
+                                atc, false, s1, kCloseCmdTimeoutMs, ignored, nullptr, true);
                             (void)st1;
 
                             const std::uint16_t s2 = seq_.next();
                             const std::vector<std::uint8_t> atz = wire::build_reset_device(s2);
                             const Status st2 = transact_with_cmd_lock(
-                                atz, false, s2, kCloseCmdTimeoutMs, ignored);
+                                atz, false, s2, kCloseCmdTimeoutMs, ignored, nullptr, true);
                             (void)st2;
-                        } catch (...) {
-                            // Best-effort close commands must never abort or skip teardown.
                         }
                     }
+                } catch (...) {
+                    // Best-effort close commands must never abort or skip teardown.
                 }
             }
 
@@ -638,7 +699,7 @@ struct Device::Impl {
     std::mutex close_mutex_;
     bool shutdown_complete_ = false;
 
-    std::mutex cmd_mutex_;
+    std::timed_mutex cmd_mutex_;
     wire::SequenceCounter seq_;
 
     std::mutex state_mutex_;
@@ -646,8 +707,10 @@ struct Device::Impl {
     std::condition_variable reply_cv_;
     std::deque<RxFrame> rx_queue_;
     PendingCommand pending_;
+    bool can_connected_ = false;
     bool rx_enabled_ = false;
     bool disconnected_ = false;
+    bool closing_ = false;
     bool closed_ = false;
     Err terminal_err_ = Err::Disconnected;
     std::string disconnect_detail_;
@@ -684,7 +747,7 @@ Status open_with_pipe(
     auto impl = std::make_unique<Device::Impl>(std::move(pipe), std::move(label));
     const Status st = impl->initialize(can_bitrate, cancel);
     if (!st.ok()) {
-        impl->shutdown(false);
+        impl->shutdown(impl->is_can_connected());
         return st;
     }
 
@@ -848,7 +911,7 @@ Status Device::add_pass_filter(
         return st;
     }
     if (reply.kind == wire::ReplyKind::Error) {
-        return map_device_error(reply.error_code);
+        return impl_->handle_device_error(reply.error_code);
     }
     if (reply.kind != wire::ReplyKind::FilterStarted || reply.proto_or_param != wire::kProtoCan) {
         return Status::failure(Err::ProtocolError, "Unexpected reply to OpenPort 2.0 atf5");
@@ -897,39 +960,24 @@ Status Device::write_can(
 
     if (timeout_ms == 0U) {
         const std::vector<std::uint8_t> cmd = wire::build_tx_can_async(can_id, data, flags);
-        std::lock_guard<std::mutex> cmd_lock(impl_->cmd_mutex_);
+        std::lock_guard<std::timed_mutex> cmd_lock(impl_->cmd_mutex_);
         {
             std::lock_guard<std::mutex> lock(impl_->state_mutex_);
-            if (impl_->closed_ || impl_->disconnected_) {
+            if (impl_->closed_ || impl_->closing_ || impl_->disconnected_) {
                 return impl_->disconnected_status_locked();
             }
         }
         const Status wr = impl_->pipe_->write_all(cmd);
         if (!wr.ok()) {
-            const bool terminal = (wr.err == Err::Disconnected || wr.err == Err::IoError);
-            if (terminal) {
-                impl_->stop_requested_.store(true, std::memory_order_release);
-            }
-            {
-                std::lock_guard<std::mutex> lock(impl_->state_mutex_);
-                if (terminal) {
-                    impl_->mark_disconnected_locked(wr.err, wr.detail);
-                }
-            }
-            impl_->rx_cv_.notify_all();
-            impl_->reply_cv_.notify_all();
-            if (terminal && impl_->pipe_ != nullptr) {
-                impl_->pipe_->close();
-            }
+            impl_->retire_transport(
+                wr.err == Err::Disconnected ? Err::Disconnected : Err::IoError,
+                wr.detail);
             return wr;
         }
         return Status::success();
     }
 
-    const std::uint64_t wait_ms_64 =
-        static_cast<std::uint64_t>(timeout_ms) + static_cast<std::uint64_t>(kTxReplyMarginMs);
-    const std::uint32_t wait_ms =
-        wait_ms_64 > 60'000ULL ? 60'000U : static_cast<std::uint32_t>(wait_ms_64);
+    const std::uint32_t wait_ms = wire::compute_tx_reply_wait_ms(timeout_ms);
 
     wire::WireReply reply;
     const Status st = impl_->send_sequenced(
@@ -951,7 +999,7 @@ Status Device::read_can(
     out_count = 0U;
 
     std::unique_lock<std::mutex> lock(impl_->state_mutex_);
-    if (impl_->closed_) {
+    if (impl_->closed_ || impl_->closing_ || impl_->disconnected_) {
         return impl_->disconnected_status_locked();
     }
 
@@ -967,29 +1015,20 @@ Status Device::read_can(
     if (out_count > 0U) {
         return Status::success();
     }
-    if (impl_->disconnected_) {
-        return impl_->disconnected_status_locked();
-    }
     if (out.empty() || timeout_ms == 0U) {
         return Status::success();
     }
 
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const auto deadline = compute_deadline(timeout_ms);
     impl_->rx_cv_.wait_until(lock, deadline, [this] {
-        return !impl_->rx_queue_.empty() || impl_->closed_ || impl_->disconnected_;
+        return !impl_->rx_queue_.empty() || impl_->closed_ || impl_->closing_ ||
+               impl_->disconnected_;
     });
 
-    if (impl_->closed_) {
+    if (impl_->closed_ || impl_->closing_ || impl_->disconnected_) {
         return impl_->disconnected_status_locked();
     }
     drain();
-    if (out_count > 0U) {
-        return Status::success();
-    }
-    if (impl_->disconnected_) {
-        return impl_->disconnected_status_locked();
-    }
     return Status::success();
 }
 
@@ -1004,7 +1043,7 @@ Status Device::read_vbatt_mv(std::uint32_t& out_mv) {
         return st;
     }
     if (reply.kind == wire::ReplyKind::Error) {
-        return map_device_error(reply.error_code);
+        return impl_->handle_device_error(reply.error_code);
     }
     if (reply.kind != wire::ReplyKind::ReadValue || reply.proto_or_param != wire::kVbattParamId) {
         return Status::failure(Err::ProtocolError, "Unexpected reply to OpenPort 2.0 atr 16");
@@ -1038,7 +1077,7 @@ Status Device::start_periodic(
         return st;
     }
     if (reply.kind == wire::ReplyKind::Error) {
-        return map_device_error(reply.error_code);
+        return impl_->handle_device_error(reply.error_code);
     }
     if (reply.kind != wire::ReplyKind::PeriodicStarted || reply.proto_or_param != wire::kProtoCan) {
         return Status::failure(Err::ProtocolError, "Unexpected reply to OpenPort 2.0 atm5");
@@ -1054,7 +1093,10 @@ void Device::stop_periodic(std::uint32_t msg_id) noexcept {
             [msg_id](std::uint16_t seq) { return wire::build_stop_periodic(msg_id, seq); },
             500U,
             reply);
-        (void)st;
+        if (st.ok() && reply.kind == wire::ReplyKind::Error) {
+            const Status err_st = impl_->handle_device_error(reply.error_code);
+            (void)err_st;
+        }
     } catch (...) {
         // Best-effort noexcept helper must never abort the process.
     }
@@ -1082,7 +1124,7 @@ std::string_view Device::firmware_version() const noexcept {
 
 void Device::close() noexcept {
     if (impl_ != nullptr) {
-        impl_->shutdown(true);
+        impl_->shutdown(impl_->is_can_connected());
     }
 }
 

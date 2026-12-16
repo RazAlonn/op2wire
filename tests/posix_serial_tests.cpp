@@ -2,16 +2,19 @@
 #include "posix_serial.hpp"
 #include "posix_serial_internal.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <poll.h>
 #include <string>
 #include <string_view>
@@ -20,6 +23,12 @@
 #include <termios.h>
 #include <thread>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <filesystem>
+#include <fstream>
+#include <vector>
+#endif
 
 #ifdef __APPLE__
 #include <util.h>
@@ -690,6 +699,637 @@ void test_u07_cfsetspeed_and_tcsetattr_verification() {
     }
 }
 
+// ============================================================================
+// #15: Full raw 8N1 tcgetattr readback verification
+// ============================================================================
+
+struct Issue15State {
+    int getattr_calls = 0;
+    tcflag_t set_iflag = static_cast<tcflag_t>(0);
+    tcflag_t set_oflag = static_cast<tcflag_t>(0);
+    tcflag_t set_lflag = static_cast<tcflag_t>(0);
+    tcflag_t set_cflag = static_cast<tcflag_t>(0);
+    tcflag_t clear_cflag = static_cast<tcflag_t>(0);
+};
+
+Issue15State g_i15;
+
+int i15_mock_tcgetattr(int fd, struct termios* tio) noexcept {
+    const int rc = ::tcgetattr(fd, tio);
+    if (rc != 0) {
+        return rc;
+    }
+    ++g_i15.getattr_calls;
+    if (g_i15.getattr_calls >= 2) {
+        tio->c_iflag |= g_i15.set_iflag;
+        tio->c_oflag |= g_i15.set_oflag;
+        tio->c_lflag |= g_i15.set_lflag;
+        tio->c_cflag &= ~g_i15.clear_cflag;
+        tio->c_cflag |= g_i15.set_cflag;
+    }
+    return 0;
+}
+
+void run_i15_stuck_flag_case(
+    const std::string& slave_path,
+    tcflag_t set_iflag,
+    tcflag_t set_oflag,
+    tcflag_t set_lflag,
+    tcflag_t set_cflag,
+    tcflag_t clear_cflag) {
+    g_i15 = Issue15State{};
+    g_i15.set_iflag = set_iflag;
+    g_i15.set_oflag = set_oflag;
+    g_i15.set_lflag = set_lflag;
+    g_i15.set_cflag = set_cflag;
+    g_i15.clear_cflag = clear_cflag;
+
+    ptest::PosixOps ops = ptest::default_posix_ops();
+    ops.tcgetattr_fn = &i15_mock_tcgetattr;
+
+    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    const auto st = ptest::open_posix_serial_pipe_with_ops(slave_path, "perm", ops, pipe);
+    CHECK(!st.ok());
+    CHECK(st.err == openport2::Err::IoError);
+    CHECK(pipe == nullptr);
+    verify_not_locked(slave_path);
+}
+
+void test_issue15_tcgetattr_readback_verifies_full_raw_8n1() {
+    PtyPair pty;
+    CHECK(create_pty(pty));
+    if (pty.slave_path.empty()) {
+        return;
+    }
+
+    const tcflag_t kZero = static_cast<tcflag_t>(0);
+    // Input flags: ISTRIP, ICRNL, INLCR, IGNCR
+    run_i15_stuck_flag_case(
+        pty.slave_path, static_cast<tcflag_t>(ISTRIP), kZero, kZero, kZero, kZero);
+    run_i15_stuck_flag_case(
+        pty.slave_path, static_cast<tcflag_t>(ICRNL), kZero, kZero, kZero, kZero);
+    run_i15_stuck_flag_case(
+        pty.slave_path, static_cast<tcflag_t>(INLCR), kZero, kZero, kZero, kZero);
+    run_i15_stuck_flag_case(
+        pty.slave_path, static_cast<tcflag_t>(IGNCR), kZero, kZero, kZero, kZero);
+    // Output flag: OPOST
+    run_i15_stuck_flag_case(
+        pty.slave_path, kZero, static_cast<tcflag_t>(OPOST), kZero, kZero, kZero);
+    // Local flag: IEXTEN
+    run_i15_stuck_flag_case(
+        pty.slave_path, kZero, kZero, static_cast<tcflag_t>(IEXTEN), kZero, kZero);
+    // Control flags: PARENB, CSTOPB, CS7 (!= CS8), missing CLOCAL, missing CREAD
+    run_i15_stuck_flag_case(
+        pty.slave_path, kZero, kZero, kZero, static_cast<tcflag_t>(PARENB), kZero);
+    run_i15_stuck_flag_case(
+        pty.slave_path, kZero, kZero, kZero, static_cast<tcflag_t>(CSTOPB), kZero);
+    run_i15_stuck_flag_case(
+        pty.slave_path,
+        kZero,
+        kZero,
+        kZero,
+        static_cast<tcflag_t>(CS7),
+        static_cast<tcflag_t>(CSIZE));
+    run_i15_stuck_flag_case(
+        pty.slave_path, kZero, kZero, kZero, kZero, static_cast<tcflag_t>(CLOCAL));
+    run_i15_stuck_flag_case(
+        pty.slave_path, kZero, kZero, kZero, kZero, static_cast<tcflag_t>(CREAD));
+}
+
+// ============================================================================
+// #16: tcflush retries on EINTR and maps errors cleanly
+// ============================================================================
+
+struct Issue16State {
+    int flush_calls = 0;
+    int eintr_count = 0;
+    int fail_errno = 0;
+};
+
+Issue16State g_i16;
+
+int i16_mock_tcflush(int fd, int queue_selector) noexcept {
+    ++g_i16.flush_calls;
+    if (g_i16.flush_calls <= g_i16.eintr_count) {
+        errno = EINTR;
+        return -1;
+    }
+    if (g_i16.fail_errno != 0) {
+        errno = g_i16.fail_errno;
+        return -1;
+    }
+    return ::tcflush(fd, queue_selector);
+}
+
+void test_issue16_tcflush_eintr_retry_and_error_mapping() {
+    PtyPair pty;
+    CHECK(create_pty(pty));
+    if (pty.slave_path.empty()) {
+        return;
+    }
+
+    // Case 1: tcflush returns EINTR once, retries, and succeeds.
+    {
+        g_i16 = Issue16State{};
+        g_i16.eintr_count = 1;
+        ptest::PosixOps ops = ptest::default_posix_ops();
+        ops.tcflush_fn = &i16_mock_tcflush;
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st =
+            ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
+        CHECK(st.ok());
+        CHECK(pipe != nullptr);
+        CHECK(g_i16.flush_calls == 2);
+        if (pipe != nullptr) {
+            pipe->close();
+        }
+        verify_not_locked(pty.slave_path);
+    }
+
+    // Case 2: tcflush fails with EIO -> Err::IoError and locks released.
+    {
+        g_i16 = Issue16State{};
+        g_i16.fail_errno = EIO;
+        ptest::PosixOps ops = ptest::default_posix_ops();
+        ops.tcflush_fn = &i16_mock_tcflush;
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st =
+            ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
+        CHECK(!st.ok());
+        CHECK(st.err == openport2::Err::IoError);
+        CHECK(pipe == nullptr);
+        CHECK(g_i16.flush_calls == 1);
+        verify_not_locked(pty.slave_path);
+    }
+
+    // Case 3: tcflush fails with ENODEV / ENOENT / ENXIO -> Err::NotFound and locks released.
+    for (const int vanished_err : {ENODEV, ENOENT, ENXIO}) {
+        g_i16 = Issue16State{};
+        g_i16.fail_errno = vanished_err;
+        ptest::PosixOps ops = ptest::default_posix_ops();
+        ops.tcflush_fn = &i16_mock_tcflush;
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st =
+            ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
+        CHECK(!st.ok());
+        CHECK(st.err == openport2::Err::NotFound);
+        CHECK(pipe == nullptr);
+        CHECK(g_i16.flush_calls == 1);
+        verify_not_locked(pty.slave_path);
+    }
+}
+
+// ============================================================================
+// #17: RAII cleanup of serial fd, wake pipe fds, and locks on std::bad_alloc
+// ============================================================================
+
+struct Issue17State {
+    int opened_serial_fd = -1;
+    int wake_fds[2] = {-1, -1};
+    int tio_nxcl_calls = 0;
+    int flock_unlock_calls = 0;
+    std::array<int, 16> closed_fds{};
+    std::size_t closed_count = 0U;
+};
+
+Issue17State g_i17;
+
+int i17_track_open(const char* path, int flags) noexcept {
+    const int fd = ::open(path, flags);
+    if (fd >= 0) {
+        g_i17.opened_serial_fd = fd;
+    }
+    return fd;
+}
+
+int i17_track_pipe(int fds[2]) noexcept {
+    const int rc = ::pipe(fds);
+    if (rc == 0) {
+        g_i17.wake_fds[0] = fds[0];
+        g_i17.wake_fds[1] = fds[1];
+    }
+    return rc;
+}
+
+int i17_track_ioctl_void(int fd, unsigned long request) noexcept {
+    if (request == static_cast<unsigned long>(TIOCNXCL) && fd == g_i17.opened_serial_fd) {
+        ++g_i17.tio_nxcl_calls;
+    }
+    return ::ioctl(fd, request);
+}
+
+int i17_track_flock(int fd, int operation) noexcept {
+    if (operation == LOCK_UN && fd == g_i17.opened_serial_fd) {
+        ++g_i17.flock_unlock_calls;
+    }
+    return ::flock(fd, operation);
+}
+
+int i17_track_close(int fd) noexcept {
+    if (g_i17.closed_count < g_i17.closed_fds.size()) {
+        g_i17.closed_fds[g_i17.closed_count] = fd;
+    }
+    ++g_i17.closed_count;
+    return ::close(fd);
+}
+
+std::unique_ptr<openport2::detail::BytePipe> i17_throw_bad_alloc(
+    int fd,
+    int wake_read_fd,
+    int wake_write_fd,
+    const ptest::PosixOps& ops) {
+    (void)fd;
+    (void)wake_read_fd;
+    (void)wake_write_fd;
+    (void)ops;
+    throw std::bad_alloc();
+}
+
+void test_issue17_bad_alloc_releases_all_fds_and_locks() {
+    PtyPair pty;
+    CHECK(create_pty(pty));
+    if (pty.slave_path.empty()) {
+        return;
+    }
+
+    g_i17 = Issue17State{};
+    ptest::PosixOps ops = ptest::default_posix_ops();
+    ops.open_fn = &i17_track_open;
+    ops.pipe_fn = &i17_track_pipe;
+    ops.ioctl_void_fn = &i17_track_ioctl_void;
+    ops.flock_fn = &i17_track_flock;
+    ops.close_fn = &i17_track_close;
+    ops.make_pipe_fn = &i17_throw_bad_alloc;
+
+    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    bool caught_bad_alloc = false;
+    try {
+        const auto ignored =
+            ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
+        (void)ignored;
+    } catch (const std::bad_alloc&) {
+        caught_bad_alloc = true;
+    }
+
+    CHECK(caught_bad_alloc);
+    CHECK(pipe == nullptr);
+    CHECK(g_i17.opened_serial_fd >= 0);
+    CHECK(g_i17.wake_fds[0] >= 0);
+    CHECK(g_i17.wake_fds[1] >= 0);
+    CHECK(g_i17.tio_nxcl_calls == 1);
+    CHECK(g_i17.flock_unlock_calls == 1);
+    CHECK(g_i17.closed_count == 3U);
+
+    const auto was_closed = [](int fd) {
+        const std::size_t limit = std::min(g_i17.closed_count, g_i17.closed_fds.size());
+        return std::find(g_i17.closed_fds.begin(), g_i17.closed_fds.begin() + static_cast<std::ptrdiff_t>(limit), fd) !=
+               g_i17.closed_fds.begin() + static_cast<std::ptrdiff_t>(limit);
+    };
+    CHECK(was_closed(g_i17.opened_serial_fd));
+    CHECK(was_closed(g_i17.wake_fds[0]));
+    CHECK(was_closed(g_i17.wake_fds[1]));
+
+    for (const int fd : {g_i17.opened_serial_fd, g_i17.wake_fds[0], g_i17.wake_fds[1]}) {
+        errno = 0;
+        const int rc = ::fcntl(fd, F_GETFD);
+        CHECK(rc == -1 && errno == EBADF);
+    }
+
+    verify_not_locked(pty.slave_path);
+}
+
+// ============================================================================
+// #25: EINTR past deadline returns Timeout without extra read()/write()
+// ============================================================================
+
+struct Issue25State {
+    int read_calls = 0;
+    int write_calls = 0;
+    int poll_calls = 0;
+    int sleep_ms_on_poll = 0;
+    int sleep_ms_on_io = 0;
+    bool io_returns_eintr = false;
+};
+
+Issue25State g_i25;
+
+ssize_t i25_mock_read(int fd, void* buf, std::size_t count) noexcept {
+    (void)fd;
+    ++g_i25.read_calls;
+    if (g_i25.read_calls == 1) {
+        if (g_i25.io_returns_eintr) {
+            if (g_i25.sleep_ms_on_io > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(g_i25.sleep_ms_on_io));
+            }
+            errno = EINTR;
+            return -1;
+        }
+        errno = EAGAIN;
+        return -1;
+    }
+    constexpr std::string_view kLate = "LATE";
+    const std::size_t to_copy = count < kLate.size() ? count : kLate.size();
+    std::memcpy(buf, kLate.data(), to_copy);
+    return static_cast<ssize_t>(to_copy);
+}
+
+ssize_t i25_mock_write(int fd, const void* buf, std::size_t count) noexcept {
+    (void)fd;
+    (void)buf;
+    ++g_i25.write_calls;
+    if (g_i25.write_calls == 1) {
+        if (g_i25.io_returns_eintr) {
+            if (g_i25.sleep_ms_on_io > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(g_i25.sleep_ms_on_io));
+            }
+            errno = EINTR;
+            return -1;
+        }
+        errno = EAGAIN;
+        return -1;
+    }
+    return static_cast<ssize_t>(count);
+}
+
+int i25_mock_poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) noexcept {
+    (void)fds;
+    (void)nfds;
+    (void)timeout_ms;
+    ++g_i25.poll_calls;
+    if (g_i25.sleep_ms_on_poll > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(g_i25.sleep_ms_on_poll));
+    }
+    errno = EINTR;
+    return -1;
+}
+
+void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
+    PtyPair pty;
+    CHECK(create_pty(pty));
+    if (pty.slave_path.empty()) {
+        return;
+    }
+    pty.slave.reset();
+
+    // Case 1: read_some() poll() returns EINTR after deadline -> no second read().
+    {
+        g_i25 = Issue25State{};
+        g_i25.sleep_ms_on_poll = 35;
+
+        ptest::PosixOps ops = ptest::default_posix_ops();
+        ops.read_fn = &i25_mock_read;
+        ops.poll_fn = &i25_mock_poll;
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st =
+            ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
+        CHECK(st.ok());
+        CHECK(pipe != nullptr);
+        if (st.ok() && pipe != nullptr) {
+            std::array<std::uint8_t, 16> buf{};
+            const auto res = pipe->read_some(buf, 15U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.bytes_read == 0U);
+            CHECK(g_i25.read_calls == 1);
+            CHECK(g_i25.poll_calls == 1);
+            pipe->close();
+        }
+    }
+
+    // Case 2: read_some() read() returns EINTR after deadline -> no second read().
+    {
+        g_i25 = Issue25State{};
+        g_i25.io_returns_eintr = true;
+        g_i25.sleep_ms_on_io = 30;
+
+        ptest::PosixOps ops = ptest::default_posix_ops();
+        ops.read_fn = &i25_mock_read;
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st =
+            ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
+        CHECK(st.ok());
+        CHECK(pipe != nullptr);
+        if (st.ok() && pipe != nullptr) {
+            std::array<std::uint8_t, 16> buf{};
+            const auto res = pipe->read_some(buf, 15U);
+            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.bytes_read == 0U);
+            CHECK(g_i25.read_calls == 1);
+            pipe->close();
+        }
+    }
+
+    // Case 3: write_all() poll() returns EINTR after deadline -> no second write().
+    {
+        g_i25 = Issue25State{};
+        g_i25.sleep_ms_on_poll = 35;
+
+        ptest::PosixOps ops = ptest::default_posix_ops();
+        ops.write_fn = &i25_mock_write;
+        ops.poll_fn = &i25_mock_poll;
+        ops.write_timeout_ms = 15;
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st =
+            ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
+        CHECK(st.ok());
+        CHECK(pipe != nullptr);
+        if (st.ok() && pipe != nullptr) {
+            const std::array<std::uint8_t, 4> payload{
+                static_cast<std::uint8_t>('a'),
+                static_cast<std::uint8_t>('t'),
+                static_cast<std::uint8_t>('i'),
+                static_cast<std::uint8_t>('\n')};
+            const auto wr = pipe->write_all(payload);
+            CHECK(!wr.ok());
+            CHECK(wr.err == openport2::Err::Timeout);
+            CHECK(g_i25.write_calls == 1);
+            CHECK(g_i25.poll_calls == 1);
+            pipe->close();
+        }
+    }
+
+    // Case 4: write_all() write() returns EINTR after deadline -> no second write().
+    {
+        g_i25 = Issue25State{};
+        g_i25.io_returns_eintr = true;
+        g_i25.sleep_ms_on_io = 30;
+
+        ptest::PosixOps ops = ptest::default_posix_ops();
+        ops.write_fn = &i25_mock_write;
+        ops.write_timeout_ms = 15;
+
+        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        const auto st =
+            ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
+        CHECK(st.ok());
+        CHECK(pipe != nullptr);
+        if (st.ok() && pipe != nullptr) {
+            const std::array<std::uint8_t, 4> payload{
+                static_cast<std::uint8_t>('a'),
+                static_cast<std::uint8_t>('t'),
+                static_cast<std::uint8_t>('i'),
+                static_cast<std::uint8_t>('\n')};
+            const auto wr = pipe->write_all(payload);
+            CHECK(!wr.ok());
+            CHECK(wr.err == openport2::Err::Timeout);
+            CHECK(g_i25.write_calls == 1);
+            pipe->close();
+        }
+    }
+}
+
+#if defined(__linux__)
+// ============================================================================
+// #26, #27, #28: Linux discovery PID guidance + vanished / EIO node skipping
+// ============================================================================
+
+struct ScopedTempDir {
+    std::filesystem::path path;
+
+    explicit ScopedTempDir(std::filesystem::path p) : path(std::move(p)) {}
+    ~ScopedTempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            const auto removed = std::filesystem::remove_all(path, ec);
+            (void)removed;
+        }
+    }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
+
+bool write_text_file(const std::filesystem::path& path, std::string_view content) {
+    std::error_code ec;
+    const bool created = std::filesystem::create_directories(path.parent_path(), ec);
+    (void)created;
+    if (ec) {
+        return false;
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        return false;
+    }
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return out.good();
+}
+
+struct LinuxAccessRule {
+    std::string path_suffix;
+    int err = 0;
+};
+
+struct LinuxDiscState {
+    std::vector<LinuxAccessRule> rules;
+};
+
+LinuxDiscState g_linux_disc;
+
+int linux_disc_mock_access(const char* path, int mode) noexcept {
+    (void)mode;
+    const std::string_view p = path != nullptr ? std::string_view(path) : std::string_view{};
+    for (const auto& rule : g_linux_disc.rules) {
+        if (p.ends_with(rule.path_suffix)) {
+            if (rule.err == 0) {
+                return 0;
+            }
+            errno = rule.err;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void test_linux_discovery_pid_guidance_and_access_errors() {
+    static std::atomic<int> dir_seq{0};
+    const int seq = dir_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::filesystem::path root =
+        std::filesystem::path("/tmp") /
+        ("openport2_linux_disc_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+         std::to_string(seq));
+    ScopedTempDir guard(root);
+
+    const std::filesystem::path sys_tty = root / "sys_class_tty";
+    const std::filesystem::path dev_dir = root / "dev";
+
+    auto add_fake_node = [&](std::string_view tty_name, std::string_view vid, std::string_view pid) {
+        const std::filesystem::path dev_sys = sys_tty / tty_name / "device";
+        CHECK(write_text_file(dev_sys / "idVendor", std::string(vid) + "\n"));
+        CHECK(write_text_file(dev_sys / "idProduct", std::string(pid) + "\n"));
+        CHECK(write_text_file(dev_dir / tty_name, ""));
+    };
+
+    add_fake_node("ttyACM0", "0403", "CC4C");
+    add_fake_node("ttyACM1", "0403", "cc4d");
+    add_fake_node("ttyACM2", "0403", "cc4d");
+    add_fake_node("ttyACM3", "0403", "cc4d");
+    add_fake_node("ttyACM4", "1234", "5678");
+
+    openport2::detail::linux_test::DiscoveryOps ops;
+    ops.sys_tty_dir = sys_tty.string();
+    ops.dev_dir = dev_dir.string();
+    ops.access_fn = &linux_disc_mock_access;
+
+    // #26: cc4c vs cc4d permission guidance uses the matched PID.
+    {
+        g_linux_disc.rules = {
+            {"/ttyACM0", EACCES},
+            {"/ttyACM1", EPERM},
+            {"/ttyACM2", ENOENT},
+            {"/ttyACM3", EIO},
+        };
+        const auto res = openport2::detail::linux_test::probe_with_ops(ops);
+        CHECK(res.summary == openport2::ProbeSummary::PermissionDenied);
+        CHECK(res.endpoints.size() == 2U);
+        if (res.endpoints.size() == 2U) {
+            CHECK(res.endpoints[0].health == openport2::EndpointHealth::PermissionDenied);
+            CHECK(res.endpoints[0].guidance.find("0403:cc4c") != std::string::npos);
+            CHECK(res.endpoints[0].guidance.find("0403:cc4d") == std::string::npos);
+            CHECK(res.endpoints[1].health == openport2::EndpointHealth::PermissionDenied);
+            CHECK(res.endpoints[1].guidance.find("0403:cc4d") != std::string::npos);
+            CHECK(res.endpoints[1].guidance.find("0403:cc4c") == std::string::npos);
+        }
+        CHECK(res.guidance.find("0403:cc4c") != std::string::npos);
+    }
+
+    // #27 & #28: ENOENT, ENODEV, ENXIO, and EIO are skipped and never reported as Ready.
+    {
+        g_linux_disc.rules = {
+            {"/ttyACM0", ENOENT},
+            {"/ttyACM1", ENODEV},
+            {"/ttyACM2", ENXIO},
+            {"/ttyACM3", EIO},
+        };
+        const auto res = openport2::detail::linux_test::probe_with_ops(ops);
+        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+        CHECK(res.endpoints.empty());
+    }
+
+    // Mixed Ready + PermissionDenied + vanished + EIO returns only Ready and PermissionDenied.
+    {
+        g_linux_disc.rules = {
+            {"/ttyACM0", 0},
+            {"/ttyACM1", ENOENT},
+            {"/ttyACM2", EIO},
+            {"/ttyACM3", EACCES},
+        };
+        const auto res = openport2::detail::linux_test::probe_with_ops(ops);
+        CHECK(res.summary == openport2::ProbeSummary::Ready);
+        CHECK(res.endpoints.size() == 2U);
+        if (res.endpoints.size() == 2U) {
+            CHECK(res.endpoints[0].health == openport2::EndpointHealth::Ready);
+            CHECK(res.endpoints[1].health == openport2::EndpointHealth::PermissionDenied);
+            CHECK(res.endpoints[1].guidance.find("0403:cc4d") != std::string::npos);
+        }
+    }
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -701,6 +1341,13 @@ int main() {
     test_u05_poll_timeout_clamped_to_int_max();
     test_u06_pollin_drained_before_hup_and_err();
     test_u07_cfsetspeed_and_tcsetattr_verification();
+    test_issue15_tcgetattr_readback_verifies_full_raw_8n1();
+    test_issue16_tcflush_eintr_retry_and_error_mapping();
+    test_issue17_bad_alloc_releases_all_fds_and_locks();
+    test_issue25_eintr_after_deadline_returns_timeout_without_retry();
+#if defined(__linux__)
+    test_linux_discovery_pid_guidance_and_access_errors();
+#endif
 
     if (g_failures != 0) {
         std::cerr << "posix_serial_tests FAILED (" << g_failures << " failures)\n";
