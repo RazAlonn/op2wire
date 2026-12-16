@@ -81,6 +81,11 @@ public:
         enforce_filters_ = enforce;
     }
 
+    void set_compact_replies(bool compact) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        compact_replies_ = compact;
+    }
+
     void inject_raw_bytes(std::span<const std::uint8_t> bytes) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -620,7 +625,8 @@ private:
                 return;
             }
             push_str_locked(
-                "arr 16 " + std::to_string(vbatt_mv_) + " " + std::to_string(seq) + "\r\n");
+                std::string(compact_replies_ ? "arr16 " : "arr 16 ") + std::to_string(vbatt_mv_) +
+                " " + std::to_string(seq) + "\r\n");
             return;
         }
 
@@ -646,7 +652,8 @@ private:
             const std::uint32_t id = next_filter_id_++;
             filters_.push_back(RecordedFilter{id, mask, pattern});
             push_str_locked(
-                "arf 5 " + std::to_string(id) + " " + std::to_string(pending_seq_) + "\r\n");
+                std::string(compact_replies_ ? "arf5 " : "arf 5 ") + std::to_string(id) + " " +
+                std::to_string(pending_seq_) + "\r\n");
             return;
         }
 
@@ -685,7 +692,8 @@ private:
             const std::uint32_t id = rec.id;
             periodics_.push_back(std::move(rec));
             push_str_locked(
-                "arm 5 " + std::to_string(id) + " " + std::to_string(pending_seq_) + "\r\n");
+                std::string(compact_replies_ ? "arm5 " : "arm 5 ") + std::to_string(id) + " " +
+                std::to_string(pending_seq_) + "\r\n");
             return;
         }
 
@@ -721,6 +729,7 @@ private:
     std::optional<std::int32_t> next_error_;
     bool drop_next_reply_ = false;
     bool enforce_filters_ = false;
+    bool compact_replies_ = true;
     bool unplugged_ = false;
     bool closed_ = false;
 

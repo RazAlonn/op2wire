@@ -2311,6 +2311,43 @@ void test_empty_ari_retries_and_fails_while_bare_version_succeeds() {
     }
 }
 
+void test_compact_and_spaced_firmware_replies() {
+    for (const bool compact : {true, false}) {
+        for (const std::size_t chunk_size : {std::size_t{1U}, std::size_t{7U}, std::size_t{0U}}) {
+            auto fake = std::make_shared<openport2::test::FakeOpenPortDevice>();
+            fake->set_compact_replies(compact);
+            fake->set_vbatt_mv(12650U);
+            fake->set_max_read_chunk(chunk_size);
+
+            std::unique_ptr<openport2::Device> dev;
+            CHECK(openport2::detail::open_with_pipe(fake->make_pipe(), "Fake", 500'000U, dev).ok());
+            if (!dev) {
+                continue;
+            }
+
+            std::uint32_t filter_id = 0U;
+            CHECK(dev->add_pass_filter(0x7FFU, 0x7E8U, filter_id).ok());
+            CHECK(filter_id > 0U);
+
+            const std::array<std::uint8_t, 4> payload = {0x02U, 0x3EU, 0x80U, 0x00U};
+            std::uint32_t periodic_id = 0U;
+            CHECK(dev->start_periodic(0x7E0U, payload, 25U, openport2::TxFlags::None, periodic_id).ok());
+            CHECK(periodic_id > 0U);
+
+            std::uint32_t vbatt_mv = 0U;
+            CHECK(dev->read_vbatt_mv(vbatt_mv).ok());
+            CHECK(vbatt_mv == 12650U);
+
+            CHECK(dev->remove_filter(filter_id).ok());
+            dev->stop_periodic(periodic_id);
+            CHECK(fake->active_filters().empty());
+            CHECK(fake->active_periodics().empty());
+            CHECK(!fake->protocol_violation());
+            dev->close();
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2349,6 +2386,7 @@ int main() {
     test_contended_close_wakes_reply_waiter_and_bounds_blocked_write();
     test_firmware_error_8_retires_device_handle();
     test_empty_ari_retries_and_fails_while_bare_version_succeeds();
+    test_compact_and_spaced_firmware_replies();
 
     if (g_failures != 0) {
         std::cerr << "openport2_device_tests: " << g_failures << " failure(s)\n";

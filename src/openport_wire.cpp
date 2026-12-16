@@ -123,11 +123,30 @@ template <typename Int>
            byte == static_cast<std::uint8_t>('\r');
 }
 
+[[nodiscard]] bool is_ascii_digit(std::uint8_t byte) noexcept {
+    return byte >= static_cast<std::uint8_t>('0') && byte <= static_cast<std::uint8_t>('9');
+}
+
+[[nodiscard]] bool is_compact_numeric_tag(std::uint8_t third_byte) noexcept {
+    return third_byte == static_cast<std::uint8_t>('f') ||
+           third_byte == static_cast<std::uint8_t>('m') ||
+           third_byte == static_cast<std::uint8_t>('r');
+}
+
 [[nodiscard]] bool is_ascii_reply_delim(std::uint8_t byte) noexcept {
     return byte == static_cast<std::uint8_t>(' ') ||
            byte == static_cast<std::uint8_t>('\t') ||
            byte == static_cast<std::uint8_t>('\r') ||
            byte == static_cast<std::uint8_t>('\n');
+}
+
+[[nodiscard]] bool is_valid_reply_fourth_byte(
+    std::uint8_t third_byte,
+    std::uint8_t fourth_byte) noexcept {
+    if (is_ascii_reply_delim(fourth_byte)) {
+        return true;
+    }
+    return is_compact_numeric_tag(third_byte) && is_ascii_digit(fourth_byte);
 }
 
 [[nodiscard]] std::optional<WireReply> parse_ascii_line(std::string_view line) {
@@ -208,11 +227,26 @@ template <typename Int>
         return reply;
     }
 
-    if (cmd == "arf" || cmd == "arm" || cmd == "arr") {
+    if (cmd.size() >= 3U &&
+        (cmd.starts_with("arf") || cmd.starts_with("arm") || cmd.starts_with("arr"))) {
+        const std::string_view tag = cmd.substr(0U, 3U);
+        const std::string_view suffix = cmd.substr(3U);
+
         std::string_view tok1;
+        if (!suffix.empty()) {
+            for (const char ch : suffix) {
+                if (!is_ascii_digit(static_cast<std::uint8_t>(ch))) {
+                    return std::nullopt;
+                }
+            }
+            tok1 = suffix;
+        } else if (!next_token(rest, tok1)) {
+            return std::nullopt;
+        }
+
         std::string_view tok2;
         std::string_view tok3;
-        if (!next_token(rest, tok1) || !next_token(rest, tok2) || !next_token(rest, tok3)) {
+        if (!next_token(rest, tok2) || !next_token(rest, tok3)) {
             return std::nullopt;
         }
         std::string_view extra;
@@ -226,9 +260,9 @@ template <typename Int>
             return std::nullopt;
         }
         WireReply reply;
-        if (cmd == "arf") {
+        if (tag == "arf") {
             reply.kind = ReplyKind::FilterStarted;
-        } else if (cmd == "arm") {
+        } else if (tag == "arm") {
             reply.kind = ReplyKind::PeriodicStarted;
         } else {
             reply.kind = ReplyKind::ReadValue;
@@ -528,7 +562,7 @@ void StreamDemuxer::feed(
             break;
         }
 
-        if (!is_ascii_reply_delim(data[3])) {
+        if (!is_valid_reply_fourth_byte(data[2], data[3])) {
             const auto* next_a =
                 std::find(data + 1U, data + avail, static_cast<std::uint8_t>('a'));
             read_offset_ = static_cast<std::size_t>(next_a - buffer_.data());

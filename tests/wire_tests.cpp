@@ -573,6 +573,169 @@ void test_interrupted_freeform_and_numeric_replies_resync_immediately() {
     }
 }
 
+void test_compact_and_spaced_arf_arm_arr_replies() {
+    using namespace openport2;
+    using namespace openport2::wire;
+
+    // 1. Compact real-hardware replies (arf5, arm5, arr16) and spaced forms interleaved with ar5.
+    {
+        const std::array<std::uint8_t, 2> payload = {0x12U, 0x34U};
+        std::vector<std::uint8_t> stream;
+        auto append = [&](const std::vector<std::uint8_t>& chunk) {
+            stream.insert(stream.end(), chunk.begin(), chunk.end());
+        };
+
+        append(as_bytes("arf5 0 44\r\n"));
+        append(make_ar5(0x00U, 0x00000100U, 0x301U, payload));
+        append(as_bytes("arm5 9 45\r\n"));
+        append(as_bytes("arr16 12650 46\r\n"));
+        append(as_bytes("arf 5 3 47\r\n"));
+        append(as_bytes("arm 5 11 48\r\n"));
+        append(as_bytes("arr 16 12700 49\r\n"));
+
+        for (const std::size_t chunk_size :
+             {std::size_t{1U}, std::size_t{2U}, std::size_t{3U}, std::size_t{7U}, std::size_t{64U}}) {
+            StreamDemuxer demuxer;
+            std::vector<RxFrame> frames;
+            std::vector<WireReply> replies;
+            for (std::size_t off = 0U; off < stream.size(); off += chunk_size) {
+                const std::size_t n = std::min(chunk_size, stream.size() - off);
+                demuxer.feed(std::span<const std::uint8_t>(stream.data() + off, n), frames, replies);
+            }
+
+            CHECK(demuxer.pending_bytes() == 0U);
+            CHECK(frames.size() == 1U);
+            if (frames.size() == 1U) {
+                CHECK(frames[0].can_id == 0x301U);
+                CHECK(frames[0].dlc == 2U);
+            }
+            CHECK(replies.size() == 6U);
+            if (replies.size() == 6U) {
+                CHECK(replies[0].kind == ReplyKind::FilterStarted);
+                CHECK(replies[0].proto_or_param == 5U);
+                CHECK(replies[0].value == 0U);
+                CHECK(replies[0].has_seq && replies[0].seq == 44U);
+
+                CHECK(replies[1].kind == ReplyKind::PeriodicStarted);
+                CHECK(replies[1].proto_or_param == 5U);
+                CHECK(replies[1].value == 9U);
+                CHECK(replies[1].has_seq && replies[1].seq == 45U);
+
+                CHECK(replies[2].kind == ReplyKind::ReadValue);
+                CHECK(replies[2].proto_or_param == 16U);
+                CHECK(replies[2].value == 12650U);
+                CHECK(replies[2].has_seq && replies[2].seq == 46U);
+
+                CHECK(replies[3].kind == ReplyKind::FilterStarted);
+                CHECK(replies[3].proto_or_param == 5U);
+                CHECK(replies[3].value == 3U);
+                CHECK(replies[3].has_seq && replies[3].seq == 47U);
+
+                CHECK(replies[4].kind == ReplyKind::PeriodicStarted);
+                CHECK(replies[4].proto_or_param == 5U);
+                CHECK(replies[4].value == 11U);
+                CHECK(replies[4].has_seq && replies[4].seq == 48U);
+
+                CHECK(replies[5].kind == ReplyKind::ReadValue);
+                CHECK(replies[5].proto_or_param == 16U);
+                CHECK(replies[5].value == 12700U);
+                CHECK(replies[5].has_seq && replies[5].seq == 49U);
+            }
+        }
+    }
+
+    // 2. Malformed compact tags, trailing/missing tokens, and non-compact digit tags must be rejected.
+    {
+        const std::array<std::string_view, 14> malformed = {
+            std::string_view("arf5x 1 2\r\n"),
+            std::string_view("arm5x 1 2\r\n"),
+            std::string_view("arr16x 12450 2\r\n"),
+            std::string_view("arf-5 1 2\r\n"),
+            std::string_view("arf5-1 2 3\r\n"),
+            std::string_view("arf5\r\n"),
+            std::string_view("arf5 1\r\n"),
+            std::string_view("arf5 1 2 3\r\n"),
+            std::string_view("arm5 1 2 extra\r\n"),
+            std::string_view("arr16 12450 2 extra\r\n"),
+            std::string_view("aro5\r\n"),
+            std::string_view("are9 1\r\n"),
+            std::string_view("ari1.17\r\n"),
+            std::string_view("arp5 0\r\n"),
+        };
+
+        for (const std::string_view line : malformed) {
+            StreamDemuxer demuxer;
+            std::vector<RxFrame> frames;
+            std::vector<WireReply> replies;
+            demuxer.feed(as_bytes(line), frames, replies);
+            CHECK(frames.empty());
+            CHECK(replies.empty());
+            CHECK(demuxer.pending_bytes() == 0U);
+        }
+    }
+
+    // 3. Eager resync (#04/#05): interrupted compact replies followed by binary ar5 (no '\n')
+    // or another valid reply recover immediately without waiting for a newline.
+    {
+        const std::array<std::uint8_t, 2> payload = {0xBEU, 0xEFU};
+        const auto frame_rec = make_ar5(0x00U, 0x05060708U, 0x515U, payload);
+
+        for (const std::string_view prefix :
+             {std::string_view("arf5"), std::string_view("arf5 1"), std::string_view("arm5 2"),
+              std::string_view("arr16 124")}) {
+            std::vector<std::uint8_t> stream = as_bytes(prefix);
+            stream.insert(stream.end(), frame_rec.begin(), frame_rec.end());
+
+            for (const std::size_t chunk_size :
+                 {std::size_t{1U}, std::size_t{2U}, std::size_t{7U}, std::size_t{64U}}) {
+                StreamDemuxer demuxer;
+                std::vector<RxFrame> frames;
+                std::vector<WireReply> replies;
+                for (std::size_t off = 0U; off < stream.size(); off += chunk_size) {
+                    const std::size_t n = std::min(chunk_size, stream.size() - off);
+                    demuxer.feed(
+                        std::span<const std::uint8_t>(stream.data() + off, n),
+                        frames,
+                        replies);
+                }
+                CHECK(demuxer.pending_bytes() == 0U);
+                CHECK(replies.empty());
+                CHECK(frames.size() == 1U);
+                if (frames.size() == 1U) {
+                    CHECK(frames[0].can_id == 0x515U);
+                    CHECK(frames[0].dlc == 2U);
+                    CHECK(frames[0].data[0] == 0xBEU && frames[0].data[1] == 0xEFU);
+                }
+            }
+        }
+    }
+
+    // 4. Malformed compact tag or merged compact replies recover the valid trailing reply.
+    {
+        StreamDemuxer demuxer;
+        std::vector<RxFrame> frames;
+        std::vector<WireReply> replies;
+        demuxer.feed(
+            as_bytes("arf5x 1 2 arf5 7 88\r\narm5 1 2 arr16 12500 89\r\n"),
+            frames,
+            replies);
+        CHECK(demuxer.pending_bytes() == 0U);
+        CHECK(frames.empty());
+        CHECK(replies.size() == 2U);
+        if (replies.size() == 2U) {
+            CHECK(replies[0].kind == ReplyKind::FilterStarted);
+            CHECK(replies[0].proto_or_param == 5U);
+            CHECK(replies[0].value == 7U);
+            CHECK(replies[0].has_seq && replies[0].seq == 88U);
+
+            CHECK(replies[1].kind == ReplyKind::ReadValue);
+            CHECK(replies[1].proto_or_param == 16U);
+            CHECK(replies[1].value == 12500U);
+            CHECK(replies[1].has_seq && replies[1].seq == 89U);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -583,6 +746,7 @@ int main() {
     test_reject_trailing_tokens_in_ascii_replies();
     test_ar5_can_id_bounds_and_torn_record_recovery();
     test_interrupted_freeform_and_numeric_replies_resync_immediately();
+    test_compact_and_spaced_arf_arm_arr_replies();
 
     if (g_failures != 0) {
         std::cerr << "openport2_wire_tests: " << g_failures << " failure(s)\n";
