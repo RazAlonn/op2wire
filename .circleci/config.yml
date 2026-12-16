@@ -28,9 +28,17 @@ jobs:
       - run:
           name: Install build tools
           command: |
-            apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-              ca-certificates git cmake ninja-build g++ clang clang-tidy python3
+            for attempt in 1 2 3; do
+              if apt-get update && \
+                 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                   -o Acquire::Retries=3 \
+                   ca-certificates git cmake ninja-build g++ clang clang-tidy python3; then
+                exit 0
+              fi
+              echo "apt-get attempt ${attempt} failed; retrying in 5s..."
+              sleep 5
+            done
+            exit 1
       - checkout
       - run:
           name: ASan+UBSan build and unit tests

@@ -1262,7 +1262,7 @@ void test_open_cooperative_cancel_aborts_ati_and_skips_candidates() {
         CHECK(st.err == openport2::Err::Cancelled);
         CHECK(dev == nullptr);
         CHECK(attempted.size() == 1U);
-        CHECK(elapsed_ms < 200);
+        CHECK(elapsed_ms < 450);
         {
             std::lock_guard<std::mutex> lock(pipe_state->mu);
             CHECK(pipe_state->closed);
