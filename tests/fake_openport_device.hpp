@@ -1,7 +1,7 @@
 #pragma once
 
 #include "byte_pipe.hpp"
-#include "openport2/device.hpp"
+#include "op2wire/device.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,7 @@
 #include <string_view>
 #include <vector>
 
-namespace openport2::test {
+namespace op2wire::test {
 
 struct RecordedFilter {
     std::uint32_t id = 0U;
@@ -749,4 +749,4 @@ private:
     std::string violation_reason_;
 };
 
-} // namespace openport2::test
+} // namespace op2wire::test

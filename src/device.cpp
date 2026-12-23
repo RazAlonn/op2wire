@@ -1,4 +1,4 @@
-#include "openport2/device.hpp"
+#include "op2wire/device.hpp"
 
 #include "byte_pipe.hpp"
 #include "openport_wire.hpp"
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace openport2 {
+namespace op2wire {
 
 namespace {
 
@@ -1128,4 +1128,4 @@ void Device::close() noexcept {
     }
 }
 
-} // namespace openport2
+} // namespace op2wire

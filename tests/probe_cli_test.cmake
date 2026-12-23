@@ -90,4 +90,4 @@ if(UNIX AND EXISTS "/dev/full")
     endif()
 endif()
 
-message(STATUS "openport2_probe_cli_tests: ALL PASSED")
+message(STATUS "op2wire_probe_cli_tests: ALL PASSED")

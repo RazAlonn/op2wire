@@ -17,7 +17,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace openport2::detail {
+namespace op2wire::detail {
 
 namespace {
 
@@ -714,4 +714,4 @@ Status open_posix_serial_pipe(
         device_path, permission_guidance, posix_test::default_posix_ops(), out_pipe);
 }
 
-} // namespace openport2::detail
+} // namespace op2wire::detail

@@ -102,7 +102,7 @@ struct ScopedTempFile {
 std::string make_temp_path(std::string_view suffix) {
     static std::atomic<int> counter{0};
     const int seq = counter.fetch_add(1, std::memory_order_relaxed);
-    return "/tmp/openport2_macos_stub_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+    return "/tmp/op2wire_macos_stub_" + std::to_string(static_cast<long>(::getpid())) + "_" +
            std::to_string(seq) + "_" + std::string(suffix);
 }
 
@@ -346,13 +346,13 @@ void test_u08_iterator_invalidation_at_start() {
     };
     g_io.invalidate_after_attempt = {true, false};
 
-    const openport2::ProbeResult res = openport2::detail::platform_probe();
+    const op2wire::ProbeResult res = op2wire::detail::platform_probe();
     CHECK(g_io.reset_calls == 1);
-    CHECK(res.summary == openport2::ProbeSummary::Ready);
+    CHECK(res.summary == op2wire::ProbeSummary::Ready);
     CHECK(res.endpoints.size() == 1U);
     if (res.endpoints.size() == 1U) {
         CHECK(res.endpoints[0].id == "macos-serial:" + dev_file.path);
-        CHECK(res.endpoints[0].health == openport2::EndpointHealth::Ready);
+        CHECK(res.endpoints[0].health == op2wire::EndpointHealth::Ready);
     }
     CHECK(g_io.live_cf_refs == 0);
     CHECK(g_io.live_io_refs == 0);
@@ -372,9 +372,9 @@ void test_u08_iterator_invalidation_mid_enumeration_deduplicates() {
     };
     g_io.invalidate_after_attempt = {true, false};
 
-    const openport2::ProbeResult res = openport2::detail::platform_probe();
+    const op2wire::ProbeResult res = op2wire::detail::platform_probe();
     CHECK(g_io.reset_calls == 1);
-    CHECK(res.summary == openport2::ProbeSummary::Ready);
+    CHECK(res.summary == op2wire::ProbeSummary::Ready);
     CHECK(res.endpoints.size() == 2U);
     if (res.endpoints.size() == 2U) {
         CHECK(res.endpoints[0].id == "macos-serial:" + dev_a.path);
@@ -394,9 +394,9 @@ void test_u08_persistent_invalidation_is_bounded() {
     };
     g_io.invalidate_after_attempt = {true};
 
-    const openport2::ProbeResult res = openport2::detail::platform_probe();
+    const op2wire::ProbeResult res = op2wire::detail::platform_probe();
     CHECK(g_io.reset_calls == 4);
-    CHECK(res.summary == openport2::ProbeSummary::NotFound);
+    CHECK(res.summary == op2wire::ProbeSummary::NotFound);
     CHECK(res.endpoints.empty());
     CHECK(g_io.live_cf_refs == 0);
     CHECK(g_io.live_io_refs == 0);
@@ -413,8 +413,8 @@ void test_u11_vanished_enoent_node_is_skipped() {
     };
     g_io.invalidate_after_attempt = {false};
 
-    const openport2::ProbeResult res = openport2::detail::platform_probe();
-    CHECK(res.summary == openport2::ProbeSummary::NotFound);
+    const op2wire::ProbeResult res = op2wire::detail::platform_probe();
+    CHECK(res.summary == op2wire::ProbeSummary::NotFound);
     CHECK(res.endpoints.empty());
     CHECK(g_io.live_cf_refs == 0);
     CHECK(g_io.live_io_refs == 0);
@@ -441,12 +441,12 @@ void test_u11_mixed_vanished_ready_and_permission_denied() {
     }};
     g_io.invalidate_after_attempt = {false};
 
-    const openport2::ProbeResult res_ready = openport2::detail::platform_probe();
-    CHECK(res_ready.summary == openport2::ProbeSummary::Ready);
+    const op2wire::ProbeResult res_ready = op2wire::detail::platform_probe();
+    CHECK(res_ready.summary == op2wire::ProbeSummary::Ready);
     CHECK(res_ready.endpoints.size() == 1U);
     if (res_ready.endpoints.size() == 1U) {
         CHECK(res_ready.endpoints[0].id == "macos-serial:" + ready_file.path);
-        CHECK(res_ready.endpoints[0].health == openport2::EndpointHealth::Ready);
+        CHECK(res_ready.endpoints[0].health == op2wire::EndpointHealth::Ready);
     }
     CHECK(g_io.live_cf_refs == 0);
     CHECK(g_io.live_io_refs == 0);
@@ -460,12 +460,12 @@ void test_u11_mixed_vanished_ready_and_permission_denied() {
         }};
         g_io.invalidate_after_attempt = {false};
 
-        const openport2::ProbeResult res_denied = openport2::detail::platform_probe();
-        CHECK(res_denied.summary == openport2::ProbeSummary::PermissionDenied);
+        const op2wire::ProbeResult res_denied = op2wire::detail::platform_probe();
+        CHECK(res_denied.summary == op2wire::ProbeSummary::PermissionDenied);
         CHECK(res_denied.endpoints.size() == 1U);
         if (res_denied.endpoints.size() == 1U) {
             CHECK(res_denied.endpoints[0].id == "macos-serial:" + denied_file.path);
-            CHECK(res_denied.endpoints[0].health == openport2::EndpointHealth::PermissionDenied);
+            CHECK(res_denied.endpoints[0].health == op2wire::EndpointHealth::PermissionDenied);
             CHECK(!res_denied.endpoints[0].guidance.empty());
         }
         CHECK(g_io.live_cf_refs == 0);
@@ -474,10 +474,10 @@ void test_u11_mixed_vanished_ready_and_permission_denied() {
 }
 
 struct ScopedAccessHook {
-    explicit ScopedAccessHook(openport2::detail::macos_test::AccessFn fn) noexcept {
-        openport2::detail::macos_test::set_access_fn(fn);
+    explicit ScopedAccessHook(op2wire::detail::macos_test::AccessFn fn) noexcept {
+        op2wire::detail::macos_test::set_access_fn(fn);
     }
-    ~ScopedAccessHook() { openport2::detail::macos_test::set_access_fn(nullptr); }
+    ~ScopedAccessHook() { op2wire::detail::macos_test::set_access_fn(nullptr); }
 
     ScopedAccessHook(const ScopedAccessHook&) = delete;
     ScopedAccessHook& operator=(const ScopedAccessHook&) = delete;
@@ -510,8 +510,8 @@ void test_issue28_access_eio_does_not_report_ready() {
         }};
         g_io.invalidate_after_attempt = {false};
 
-        const openport2::ProbeResult res = openport2::detail::platform_probe();
-        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+        const op2wire::ProbeResult res = op2wire::detail::platform_probe();
+        CHECK(res.summary == op2wire::ProbeSummary::NotFound);
         CHECK(res.endpoints.empty());
         CHECK(g_io.live_cf_refs == 0);
         CHECK(g_io.live_io_refs == 0);
@@ -526,12 +526,12 @@ void test_issue28_access_eio_does_not_report_ready() {
         }};
         g_io.invalidate_after_attempt = {false};
 
-        const openport2::ProbeResult res = openport2::detail::platform_probe();
-        CHECK(res.summary == openport2::ProbeSummary::Ready);
+        const op2wire::ProbeResult res = op2wire::detail::platform_probe();
+        CHECK(res.summary == op2wire::ProbeSummary::Ready);
         CHECK(res.endpoints.size() == 1U);
         if (res.endpoints.size() == 1U) {
             CHECK(res.endpoints[0].id == "macos-serial:" + ready_file.path);
-            CHECK(res.endpoints[0].health == openport2::EndpointHealth::Ready);
+            CHECK(res.endpoints[0].health == op2wire::EndpointHealth::Ready);
         }
         CHECK(g_io.live_cf_refs == 0);
         CHECK(g_io.live_io_refs == 0);
@@ -546,11 +546,11 @@ void test_issue29_iokit_failure_reports_io_error_and_guidance() {
     g_io.matching_services_result = kIoReturnUnsupported;
 
     {
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         std::string label;
-        const openport2::Status st = openport2::detail::platform_open_pipe({}, pipe, label);
+        const op2wire::Status st = op2wire::detail::platform_open_pipe({}, pipe, label);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         CHECK(label.empty());
         CHECK(st.detail.find("-536870201") != std::string::npos);
@@ -559,20 +559,20 @@ void test_issue29_iokit_failure_reports_io_error_and_guidance() {
     }
 
     {
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         std::string label;
-        const openport2::Status st =
-            openport2::detail::platform_open_pipe("macos-serial:/dev/cu.usbmodem1", pipe, label);
+        const op2wire::Status st =
+            op2wire::detail::platform_open_pipe("macos-serial:/dev/cu.usbmodem1", pipe, label);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         CHECK(g_io.live_cf_refs == 0);
         CHECK(g_io.live_io_refs == 0);
     }
 
     {
-        const openport2::ProbeResult res = openport2::detail::platform_probe();
-        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+        const op2wire::ProbeResult res = op2wire::detail::platform_probe();
+        CHECK(res.summary == op2wire::ProbeSummary::NotFound);
         CHECK(res.endpoints.empty());
         CHECK(!res.guidance.empty());
         CHECK(res.guidance != "Connect an OpenPort 2.0 cable over USB.");
@@ -587,15 +587,15 @@ void test_issue29_iokit_failure_reports_io_error_and_guidance() {
         g_io.reset();
         g_io.matching_returns_null = true;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         std::string label;
-        const openport2::Status st = openport2::detail::platform_open_pipe({}, pipe, label);
+        const op2wire::Status st = op2wire::detail::platform_open_pipe({}, pipe, label);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
 
-        const openport2::ProbeResult res = openport2::detail::platform_probe();
-        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+        const op2wire::ProbeResult res = op2wire::detail::platform_probe();
+        CHECK(res.summary == op2wire::ProbeSummary::NotFound);
         CHECK(res.endpoints.empty());
         CHECK(res.guidance != "Connect an OpenPort 2.0 cable over USB.");
         CHECK(res.guidance.find("IOKit") != std::string::npos);

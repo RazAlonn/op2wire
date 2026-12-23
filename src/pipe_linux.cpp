@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace openport2::detail {
+namespace op2wire::detail {
 
 namespace {
 
@@ -263,4 +263,4 @@ Status platform_open_pipe(
     return st;
 }
 
-} // namespace openport2::detail
+} // namespace op2wire::detail

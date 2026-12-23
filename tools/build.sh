@@ -14,9 +14,9 @@ case "$PRESET" in
         BUILD_DIR="$REPO_ROOT/build/asan"
         cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DOPENPORT2_ENABLE_ASAN=ON \
-            -DOPENPORT2_BUILD_TESTS=ON \
-            -DOPENPORT2_BUILD_TOOLS=ON
+            -DOP2WIRE_ENABLE_ASAN=ON \
+            -DOP2WIRE_BUILD_TESTS=ON \
+            -DOP2WIRE_BUILD_TOOLS=ON
         cmake --build "$BUILD_DIR"
         ctest --test-dir "$BUILD_DIR" --output-on-failure
         echo "=== ASan+UBSan build & tests PASSED ==="
@@ -41,9 +41,9 @@ case "$PRESET" in
         cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DOPENPORT2_ENABLE_ASAN=OFF \
-            -DOPENPORT2_BUILD_TESTS=ON \
-            -DOPENPORT2_BUILD_TOOLS=ON
+            -DOP2WIRE_ENABLE_ASAN=OFF \
+            -DOP2WIRE_BUILD_TESTS=ON \
+            -DOP2WIRE_BUILD_TOOLS=ON
 
         EXTRA_ARGS=()
         if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -66,9 +66,9 @@ case "$PRESET" in
         BUILD_DIR="$REPO_ROOT/build/release"
         cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DOPENPORT2_ENABLE_ASAN=OFF \
-            -DOPENPORT2_BUILD_TESTS=ON \
-            -DOPENPORT2_BUILD_TOOLS=ON
+            -DOP2WIRE_ENABLE_ASAN=OFF \
+            -DOP2WIRE_BUILD_TESTS=ON \
+            -DOP2WIRE_BUILD_TOOLS=ON
         cmake --build "$BUILD_DIR"
         ctest --test-dir "$BUILD_DIR" --output-on-failure
         echo "=== Release build & tests PASSED ==="

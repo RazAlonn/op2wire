@@ -1,6 +1,6 @@
 #pragma once
 
-#include "openport2/device.hpp"
+#include "op2wire/device.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace openport2::wire {
+namespace op2wire::wire {
 
 inline constexpr std::uint32_t kProtoCan = 5U;
 inline constexpr std::uint32_t kPassFilterType = 1U;
@@ -134,4 +134,4 @@ private:
     std::size_t read_offset_ = 0U;
 };
 
-} // namespace openport2::wire
+} // namespace op2wire::wire

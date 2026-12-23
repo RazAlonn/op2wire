@@ -17,7 +17,7 @@
 #include <string_view>
 #include <utility>
 
-namespace openport2::detail {
+namespace op2wire::detail {
 
 namespace {
 
@@ -901,4 +901,4 @@ DWORD clamp_win32_wait_timeout_ms(std::int64_t remaining_ms) noexcept {
 
 } // namespace win32_test
 
-} // namespace openport2::detail
+} // namespace op2wire::detail

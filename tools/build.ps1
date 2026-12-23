@@ -85,8 +85,8 @@ switch ($Preset) {
             "-G", "Ninja",
             "-DCMAKE_MAKE_PROGRAM=$Ninja",
             "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
-            "-DOPENPORT2_ENABLE_ASAN=ON",
-            "-DOPENPORT2_BUILD_TESTS=ON"
+            "-DOP2WIRE_ENABLE_ASAN=ON",
+            "-DOP2WIRE_BUILD_TESTS=ON"
         )
         Invoke-Checked cmake @("--build", $BuildDir)
         Invoke-Checked ctest @("--test-dir", $BuildDir, "--output-on-failure")
@@ -103,9 +103,9 @@ switch ($Preset) {
             "-DCMAKE_MAKE_PROGRAM=$Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-            "-DOPENPORT2_ENABLE_ASAN=OFF",
-            "-DOPENPORT2_BUILD_TESTS=ON",
-            "-DOPENPORT2_BUILD_TOOLS=ON"
+            "-DOP2WIRE_ENABLE_ASAN=OFF",
+            "-DOP2WIRE_BUILD_TESTS=ON",
+            "-DOP2WIRE_BUILD_TOOLS=ON"
         )
 
         $compileDb = Join-Path $BuildDir "compile_commands.json"
@@ -133,8 +133,8 @@ switch ($Preset) {
             "-G", "Ninja",
             "-DCMAKE_MAKE_PROGRAM=$Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
-            "-DOPENPORT2_ENABLE_ASAN=OFF",
-            "-DOPENPORT2_BUILD_TESTS=ON"
+            "-DOP2WIRE_ENABLE_ASAN=OFF",
+            "-DOP2WIRE_BUILD_TESTS=ON"
         )
         Invoke-Checked cmake @("--build", $BuildDir)
         Invoke-Checked ctest @("--test-dir", $BuildDir, "--output-on-failure")

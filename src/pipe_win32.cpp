@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace openport2::detail {
+namespace op2wire::detail {
 
 namespace {
 
@@ -925,4 +925,4 @@ std::optional<std::wstring> extract_interface_detail_path(
 
 } // namespace win32_test
 
-} // namespace openport2::detail
+} // namespace op2wire::detail

@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace openport2::detail {
+namespace op2wire::detail {
 
 namespace {
 
@@ -1047,4 +1047,4 @@ Status open_winusb_pipe_with_api(
 
 } // namespace win32_test
 
-} // namespace openport2::detail
+} // namespace op2wire::detail

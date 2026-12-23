@@ -1,6 +1,6 @@
 #pragma once
 
-#include "openport2/device.hpp"
+#include "op2wire/device.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace openport2::detail {
+namespace op2wire::detail {
 
 enum class PipeReadStatus {
     Ok,
@@ -61,4 +61,4 @@ struct PlatformOpenHooks {
     std::unique_ptr<Device>& out_device,
     const std::atomic<bool>* cancel = nullptr);
 
-} // namespace openport2::detail
+} // namespace op2wire::detail

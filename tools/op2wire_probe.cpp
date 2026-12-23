@@ -1,4 +1,4 @@
-#include "openport2/device.hpp"
+#include "op2wire/device.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,31 +18,31 @@ namespace {
 
 constexpr std::uint32_t kMaxListenPollMs = 100U;
 
-[[nodiscard]] const char* summary_name(openport2::ProbeSummary summary) noexcept {
+[[nodiscard]] const char* summary_name(op2wire::ProbeSummary summary) noexcept {
     switch (summary) {
-    case openport2::ProbeSummary::Ready:
+    case op2wire::ProbeSummary::Ready:
         return "Ready";
-    case openport2::ProbeSummary::NotFound:
+    case op2wire::ProbeSummary::NotFound:
         return "NotFound";
-    case openport2::ProbeSummary::DriverBlocked:
+    case op2wire::ProbeSummary::DriverBlocked:
         return "DriverBlocked";
-    case openport2::ProbeSummary::PermissionDenied:
+    case op2wire::ProbeSummary::PermissionDenied:
         return "PermissionDenied";
-    case openport2::ProbeSummary::Busy:
+    case op2wire::ProbeSummary::Busy:
         return "Busy";
     }
     return "Unknown";
 }
 
-[[nodiscard]] const char* health_name(openport2::EndpointHealth health) noexcept {
+[[nodiscard]] const char* health_name(op2wire::EndpointHealth health) noexcept {
     switch (health) {
-    case openport2::EndpointHealth::Ready:
+    case op2wire::EndpointHealth::Ready:
         return "Ready";
-    case openport2::EndpointHealth::DriverBlocked:
+    case op2wire::EndpointHealth::DriverBlocked:
         return "DriverBlocked";
-    case openport2::EndpointHealth::PermissionDenied:
+    case op2wire::EndpointHealth::PermissionDenied:
         return "PermissionDenied";
-    case openport2::EndpointHealth::Busy:
+    case op2wire::EndpointHealth::Busy:
         return "Busy";
     }
     return "Unknown";
@@ -81,7 +81,7 @@ constexpr std::uint32_t kMaxListenPollMs = 100U;
     return 0;
 }
 
-[[nodiscard]] std::string format_can_frame(const openport2::RxFrame& frame) {
+[[nodiscard]] std::string format_can_frame(const op2wire::RxFrame& frame) {
     std::ostringstream oss;
     oss << frame.timestamp_us << " us  0x" << std::hex << std::uppercase;
     if (frame.is_extended) {
@@ -131,12 +131,12 @@ constexpr std::uint32_t kMaxListenPollMs = 100U;
 }
 
 int run_probe() {
-    const openport2::ProbeResult res = openport2::probe();
+    const op2wire::ProbeResult res = op2wire::probe();
     std::cout << "summary: " << summary_name(res.summary) << '\n';
     if (!res.guidance.empty()) {
         std::cout << "guidance: " << res.guidance << '\n';
     }
-    for (const openport2::Endpoint& ep : res.endpoints) {
+    for (const op2wire::Endpoint& ep : res.endpoints) {
         std::cout << "  - [" << health_name(ep.health) << "] " << ep.label
                   << " (id=" << ep.id << ")\n";
         if (!ep.guidance.empty()) {
@@ -147,8 +147,8 @@ int run_probe() {
 }
 
 int run_vbatt() {
-    std::unique_ptr<openport2::Device> dev;
-    const openport2::Status st = openport2::Device::open(dev, 500'000U);
+    std::unique_ptr<op2wire::Device> dev;
+    const op2wire::Status st = op2wire::Device::open(dev, 500'000U);
     if (!st.ok()) {
         std::cerr << "open failed: " << st.detail << '\n';
         if (!st.guidance.empty()) {
@@ -159,7 +159,7 @@ int run_vbatt() {
     std::cout << "device: " << dev->label() << " (fw " << dev->firmware_version() << ")\n";
 
     std::uint32_t mv = 0U;
-    const openport2::Status vst = dev->read_vbatt_mv(mv);
+    const op2wire::Status vst = dev->read_vbatt_mv(mv);
     if (!vst.ok()) {
         std::cerr << "read_vbatt_mv failed: " << vst.detail << '\n';
         return 1;
@@ -170,8 +170,8 @@ int run_vbatt() {
 }
 
 int run_listen(std::uint32_t bitrate, std::uint32_t duration_sec) {
-    std::unique_ptr<openport2::Device> dev;
-    const openport2::Status st = openport2::Device::open(dev, bitrate);
+    std::unique_ptr<op2wire::Device> dev;
+    const op2wire::Status st = op2wire::Device::open(dev, bitrate);
     if (!st.ok()) {
         std::cerr << "open failed: " << st.detail << '\n';
         if (!st.guidance.empty()) {
@@ -183,7 +183,7 @@ int run_listen(std::uint32_t bitrate, std::uint32_t duration_sec) {
               << ") at " << bitrate << " bps for " << duration_sec << "s...\n";
 
     std::uint32_t filter_id = 0U;
-    const openport2::Status fst = dev->add_pass_filter(0U, 0U, filter_id);
+    const op2wire::Status fst = dev->add_pass_filter(0U, 0U, filter_id);
     if (!fst.ok()) {
         std::cerr << "add_pass_filter failed: " << fst.detail << '\n';
         return 1;
@@ -191,7 +191,7 @@ int run_listen(std::uint32_t bitrate, std::uint32_t duration_sec) {
     dev->clear_rx();
 
     const auto end = compute_listen_deadline(std::chrono::steady_clock::now(), duration_sec);
-    std::array<openport2::RxFrame, 32> batch{};
+    std::array<op2wire::RxFrame, 32> batch{};
     std::size_t total = 0U;
     for (;;) {
         const std::uint32_t poll_ms =
@@ -200,7 +200,7 @@ int run_listen(std::uint32_t bitrate, std::uint32_t duration_sec) {
             break;
         }
         std::size_t count = 0U;
-        const openport2::Status rst = dev->read_can(batch, count, poll_ms);
+        const op2wire::Status rst = dev->read_can(batch, count, poll_ms);
         if (!rst.ok()) {
             std::cerr << "read_can failed: " << rst.detail << '\n';
             return 1;
@@ -250,6 +250,6 @@ int main(int argc, char** argv) {
         return run_listen(bitrate, seconds);
     }
 
-    std::cerr << "Usage: openport2_probe [probe | vbatt | listen [500k] [seconds]]\n";
+    std::cerr << "Usage: op2wire_probe [probe | vbatt | listen [500k] [seconds]]\n";
     return 2;
 }

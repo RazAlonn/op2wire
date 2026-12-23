@@ -55,7 +55,7 @@ std::vector<std::uint8_t> make_ar5(
 }
 
 void test_sequence_counter_wraparound() {
-    openport2::wire::SequenceCounter seq;
+    op2wire::wire::SequenceCounter seq;
     CHECK(seq.next() == 1U);
     CHECK(seq.next() == 2U);
 
@@ -66,8 +66,8 @@ void test_sequence_counter_wraparound() {
 }
 
 void test_command_builders() {
-    using namespace openport2;
-    using namespace openport2::wire;
+    using namespace op2wire;
+    using namespace op2wire::wire;
 
     CHECK(build_identify() == as_bytes("\r\n\r\nati\r\n"));
     CHECK(build_reset_channels(1U) == as_bytes("ata 1\r\n"));
@@ -122,8 +122,8 @@ void test_command_builders() {
 }
 
 void test_ar5_flag_bits_and_payload_hazards() {
-    using namespace openport2;
-    using namespace openport2::wire;
+    using namespace op2wire;
+    using namespace op2wire::wire;
 
     // Payload intentionally embeds "ar5", "\r\n", and ASCII reply fragments.
     const std::array<std::uint8_t, 8> hazard_payload = {
@@ -245,8 +245,8 @@ void test_ar5_flag_bits_and_payload_hazards() {
 }
 
 void test_demuxer_resync_after_stray_bytes_and_dlc1_frames() {
-    using namespace openport2;
-    using namespace openport2::wire;
+    using namespace op2wire;
+    using namespace op2wire::wire;
 
     // B02: 1 stray byte followed by 100 DLC=1 ar5 frames (body_len == 0x0A == '\n') + valid reply.
     {
@@ -342,8 +342,8 @@ void test_demuxer_resync_after_stray_bytes_and_dlc1_frames() {
 }
 
 void test_reject_trailing_tokens_in_ascii_replies() {
-    using namespace openport2;
-    using namespace openport2::wire;
+    using namespace op2wire;
+    using namespace op2wire::wire;
 
     // B19: Trailing tokens/garbage on aro, are, arf, arm, arr must be rejected.
     const std::array<std::string_view, 5> malformed = {
@@ -404,8 +404,8 @@ void test_reject_trailing_tokens_in_ascii_replies() {
 }
 
 void test_ar5_can_id_bounds_and_torn_record_recovery() {
-    using namespace openport2;
-    using namespace openport2::wire;
+    using namespace op2wire;
+    using namespace op2wire::wire;
 
     // #03: Torn zero-payload ar5 missing its 4-byte CAN ID followed by intact 0x300 frame.
     // The torn header's body[5..8] would read 'a','r','5',0x09 (0x61723509 > 0x7FF),
@@ -479,8 +479,8 @@ void test_ar5_can_id_bounds_and_torn_record_recovery() {
 }
 
 void test_interrupted_freeform_and_numeric_replies_resync_immediately() {
-    using namespace openport2;
-    using namespace openport2::wire;
+    using namespace op2wire;
+    using namespace op2wire::wire;
 
     // #04: Interrupted arp / ari followed by binary ar5 (no 0x0A byte) and arr reply.
     for (const std::string_view prefix :
@@ -574,8 +574,8 @@ void test_interrupted_freeform_and_numeric_replies_resync_immediately() {
 }
 
 void test_compact_and_spaced_arf_arm_arr_replies() {
-    using namespace openport2;
-    using namespace openport2::wire;
+    using namespace op2wire;
+    using namespace op2wire::wire;
 
     // 1. Compact real-hardware replies (arf5, arm5, arr16) and spaced forms interleaved with ar5.
     {
@@ -749,9 +749,9 @@ int main() {
     test_compact_and_spaced_arf_arm_arr_replies();
 
     if (g_failures != 0) {
-        std::cerr << "openport2_wire_tests: " << g_failures << " failure(s)\n";
+        std::cerr << "op2wire_wire_tests: " << g_failures << " failure(s)\n";
         return 1;
     }
-    std::cout << "openport2_wire_tests: ALL PASSED\n";
+    std::cout << "op2wire_wire_tests: ALL PASSED\n";
     return 0;
 }

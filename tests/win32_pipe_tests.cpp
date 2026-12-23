@@ -26,7 +26,7 @@
 
 namespace {
 
-namespace w32 = openport2::detail::win32_test;
+namespace w32 = op2wire::detail::win32_test;
 
 int g_failures = 0;
 
@@ -63,7 +63,7 @@ std::string to_lower_wide_ascii(std::wstring_view s) {
     return out;
 }
 
-std::string read_exact(openport2::detail::BytePipe& pipe, std::size_t expected_bytes, std::uint32_t timeout_ms) {
+std::string read_exact(op2wire::detail::BytePipe& pipe, std::size_t expected_bytes, std::uint32_t timeout_ms) {
     std::string out;
     out.reserve(expected_bytes);
     const auto deadline =
@@ -79,13 +79,13 @@ std::string read_exact(openport2::detail::BytePipe& pipe, std::size_t expected_b
         const auto wait_ms = rem > 0 ? static_cast<std::uint32_t>(rem) : 1U;
         const std::size_t want = std::min<std::size_t>(buf.size(), expected_bytes - out.size());
         const auto res = pipe.read_some(std::span<std::uint8_t>(buf.data(), want), wait_ms);
-        if (res.status == openport2::detail::PipeReadStatus::Ok) {
+        if (res.status == op2wire::detail::PipeReadStatus::Ok) {
             for (std::size_t i = 0U; i < res.bytes_read; ++i) {
                 out.push_back(static_cast<char>(buf[i]));
             }
             continue;
         }
-        if (res.status == openport2::detail::PipeReadStatus::Timeout) {
+        if (res.status == op2wire::detail::PipeReadStatus::Timeout) {
             continue;
         }
         break;
@@ -692,7 +692,7 @@ void test_u03_winusb_sync_completion_uses_get_overlapped_result() {
             // Synchronous TRUE write where GetOverlappedResult reports ERROR_SEM_TIMEOUT.
             state.next_write_action.ov_error = ERROR_SEM_TIMEOUT;
             const auto st_to = pipe->write_all(payload);
-            CHECK(st_to.err == openport2::Err::Timeout);
+            CHECK(st_to.err == op2wire::Err::Timeout);
             pipe->close();
         }
     }
@@ -746,12 +746,12 @@ void test_u02_driver_write_timeouts_map_to_timeout() {
         CHECK(pipe != nullptr);
         if (pipe) {
             const auto st = pipe->write_all(payload);
-            CHECK(st.err == openport2::Err::Timeout);
+            CHECK(st.err == op2wire::Err::Timeout);
 
             // 2. WinUSB immediate ERROR_SEM_TIMEOUT -> Err::Timeout
             state.next_write_action.immediate_error = ERROR_SEM_TIMEOUT;
             const auto st_imm = pipe->write_all(payload);
-            CHECK(st_imm.err == openport2::Err::Timeout);
+            CHECK(st_imm.err == op2wire::Err::Timeout);
             pipe->close();
         }
     }
@@ -773,7 +773,7 @@ void test_u02_driver_write_timeouts_map_to_timeout() {
             // Sync 0-byte WriteFile completion on serial -> Err::Timeout
             state.write_ret = TRUE;
             state.write_bytes = 0U;
-            CHECK(serial_pipe->write_all(payload).err == openport2::Err::Timeout);
+            CHECK(serial_pipe->write_all(payload).err == op2wire::Err::Timeout);
 
             // Overlapped 0-byte GetOverlappedResult completion on serial -> Err::Timeout
             state.write_ret = FALSE;
@@ -781,17 +781,17 @@ void test_u02_driver_write_timeouts_map_to_timeout() {
             state.wait_return = WAIT_OBJECT_0 + 1U;
             state.write_ov_ret = TRUE;
             state.write_ov_bytes = 0U;
-            CHECK(serial_pipe->write_all(payload).err == openport2::Err::Timeout);
+            CHECK(serial_pipe->write_all(payload).err == op2wire::Err::Timeout);
 
             // Overlapped ERROR_SEM_TIMEOUT -> Err::Timeout
             state.write_ov_ret = FALSE;
             state.write_ov_err = ERROR_SEM_TIMEOUT;
-            CHECK(serial_pipe->write_all(payload).err == openport2::Err::Timeout);
+            CHECK(serial_pipe->write_all(payload).err == op2wire::Err::Timeout);
 
             // Immediate ERROR_SEM_TIMEOUT -> Err::Timeout
             state.write_ret = FALSE;
             state.write_err = ERROR_SEM_TIMEOUT;
-            CHECK(serial_pipe->write_all(payload).err == openport2::Err::Timeout);
+            CHECK(serial_pipe->write_all(payload).err == op2wire::Err::Timeout);
 
             serial_pipe->close();
         }
@@ -813,11 +813,11 @@ void test_u02_driver_write_timeouts_map_to_timeout() {
             make_mock_file_io_ops());
         CHECK(direct_pipe != nullptr);
         if (direct_pipe) {
-            CHECK(direct_pipe->write_all(payload).err == openport2::Err::IoError);
+            CHECK(direct_pipe->write_all(payload).err == op2wire::Err::IoError);
 
             state.write_ret = FALSE;
             state.write_err = ERROR_SEM_TIMEOUT;
-            CHECK(direct_pipe->write_all(payload).err == openport2::Err::Timeout);
+            CHECK(direct_pipe->write_all(payload).err == op2wire::Err::Timeout);
 
             direct_pipe->close();
         }
@@ -895,7 +895,7 @@ void test_u04_winusb_dll_ignores_app_dir_hijack() {
 
     const std::filesystem::path temp_dir =
         std::filesystem::temp_directory_path() /
-        (L"openport2_u04_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+        (L"op2wire_u04_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
          std::to_wstring(GetTickCount64()));
 
     struct DirCleanup {
@@ -1016,7 +1016,7 @@ void test_u05_win32_read_timeout_avoids_infinite() {
     std::array<std::uint8_t, 16> buf{};
     for (int i = 0; i < 200; ++i) {
         const auto res = pipe->read_some(buf, std::numeric_limits<std::uint32_t>::max());
-        CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+        CHECK(res.status == op2wire::detail::PipeReadStatus::Ok);
         CHECK(res.bytes_read == 1U);
     }
 
@@ -1136,7 +1136,7 @@ struct ConcurrentWinUsbWriteState {
     int total_writes = 0;
     bool saw_overlap_conflict = false;
     bool trigger_close_on_first_write = false;
-    openport2::detail::BytePipe* pipe_to_close = nullptr;
+    op2wire::detail::BytePipe* pipe_to_close = nullptr;
     std::thread closer_thread;
     HANDLE first_write_done_ev = nullptr;
     bool close_initiated = false;
@@ -1253,8 +1253,8 @@ void test_audit_01_concurrent_overlapped_serialization() {
         CHECK(pipe != nullptr);
         if (pipe) {
             std::array<std::uint8_t, 256> payload{};
-            openport2::Status s1;
-            openport2::Status s2;
+            op2wire::Status s1;
+            op2wire::Status s2;
             std::thread t1([&] { s1 = pipe->write_all(payload); });
             std::thread t2([&] { s2 = pipe->write_all(payload); });
             t1.join();
@@ -1272,9 +1272,9 @@ void test_audit_01_concurrent_overlapped_serialization() {
     // FILE_FLAG_OVERLAPPED named pipes (no ERROR_IO_INCOMPLETE / dangling stack OVERLAPPED).
     {
         const std::wstring pipe_name =
-            L"\\\\.\\pipe\\openport2_audit01_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+            L"\\\\.\\pipe\\op2wire_audit01_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
             std::to_wstring(GetTickCount64());
-        openport2::detail::win32::ScopedHandle server(CreateNamedPipeW(
+        op2wire::detail::win32::ScopedHandle server(CreateNamedPipeW(
             pipe_name.c_str(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
@@ -1293,8 +1293,8 @@ void test_audit_01_concurrent_overlapped_serialization() {
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                 nullptr);
-            CHECK(openport2::detail::win32::is_valid_handle(client_raw));
-            if (openport2::detail::win32::is_valid_handle(client_raw)) {
+            CHECK(op2wire::detail::win32::is_valid_handle(client_raw));
+            if (op2wire::detail::win32::is_valid_handle(client_raw)) {
                 auto pipe = w32::make_overlapped_file_pipe(
                     client_raw,
                     w32::kDirectMaxWriteChunk,
@@ -1305,8 +1305,8 @@ void test_audit_01_concurrent_overlapped_serialization() {
                     // Concurrent reads
                     std::array<std::uint8_t, 8> rbuf1{};
                     std::array<std::uint8_t, 8> rbuf2{};
-                    openport2::detail::PipeReadResult r1{};
-                    openport2::detail::PipeReadResult r2{};
+                    op2wire::detail::PipeReadResult r1{};
+                    op2wire::detail::PipeReadResult r2{};
                     std::thread rt1([&] { r1 = pipe->read_some(rbuf1, 2000U); });
                     std::thread rt2([&] { r2 = pipe->read_some(rbuf2, 2000U); });
 
@@ -1329,15 +1329,15 @@ void test_audit_01_concurrent_overlapped_serialization() {
 
                     rt1.join();
                     rt2.join();
-                    CHECK(r1.status == openport2::detail::PipeReadStatus::Ok);
-                    CHECK(r2.status == openport2::detail::PipeReadStatus::Ok);
+                    CHECK(r1.status == op2wire::detail::PipeReadStatus::Ok);
+                    CHECK(r2.status == op2wire::detail::PipeReadStatus::Ok);
                     CHECK(r1.bytes_read + r2.bytes_read == 16U);
 
                     // Concurrent writes
                     const std::array<std::uint8_t, 16> wbuf1{};
                     const std::array<std::uint8_t, 16> wbuf2{};
-                    openport2::Status w1;
-                    openport2::Status w2;
+                    op2wire::Status w1;
+                    op2wire::Status w2;
                     std::thread wt1([&] { w1 = pipe->write_all(wbuf1); });
                     std::thread wt2([&] { w2 = pipe->write_all(wbuf2); });
 
@@ -1394,13 +1394,13 @@ void test_audit_02_operation_aborted_maps_to_disconnected() {
         if (pipe) {
             state.write_ret = FALSE;
             state.write_err = ERROR_OPERATION_ABORTED;
-            CHECK(pipe->write_all(payload).err == openport2::Err::Disconnected);
+            CHECK(pipe->write_all(payload).err == op2wire::Err::Disconnected);
 
             state.read_ret = FALSE;
             state.read_err = ERROR_OPERATION_ABORTED;
             std::array<std::uint8_t, 16> buf{};
             CHECK(pipe->read_some(buf, 50U).status ==
-                  openport2::detail::PipeReadStatus::Disconnected);
+                  op2wire::detail::PipeReadStatus::Disconnected);
 
             // Overlapped ReadFile completing with ERROR_OPERATION_ABORTED while closed_ == false (unplug)
             state.read_ret = FALSE;
@@ -1429,7 +1429,7 @@ void test_audit_02_operation_aborted_maps_to_disconnected() {
             CHECK(unplug_pipe != nullptr);
             if (unplug_pipe) {
                 CHECK(unplug_pipe->read_some(buf, 50U).status ==
-                      openport2::detail::PipeReadStatus::Disconnected);
+                      op2wire::detail::PipeReadStatus::Disconnected);
                 unplug_pipe->close();
             }
         }
@@ -1452,7 +1452,7 @@ void test_audit_02_operation_aborted_maps_to_disconnected() {
             false);
         CHECK(pipe != nullptr);
         if (pipe) {
-            CHECK(pipe->write_all(payload).err == openport2::Err::Disconnected);
+            CHECK(pipe->write_all(payload).err == op2wire::Err::Disconnected);
             pipe->close();
         }
     }
@@ -1478,7 +1478,7 @@ void test_audit_03_winusb_pump_classifies_ioerror_vs_disconnected() {
         if (pipe) {
             std::array<std::uint8_t, 32> buf{};
             const auto res = pipe->read_some(buf, 1000U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::IoError);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::IoError);
             CHECK(res.detail.find("23") != std::string::npos);
             pipe->close();
         }
@@ -1503,7 +1503,7 @@ void test_audit_03_winusb_pump_classifies_ioerror_vs_disconnected() {
         if (pipe) {
             std::array<std::uint8_t, 32> buf{};
             const auto res = pipe->read_some(buf, 1000U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Disconnected);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Disconnected);
             pipe->close();
         }
     }
@@ -1534,7 +1534,7 @@ void test_audit_04_winusb_read_some_after_close_discards_stale_ring() {
 
     std::array<std::uint8_t, 32> buf{};
     const auto res = pipe->read_some(buf, 0U);
-    CHECK(res.status == openport2::detail::PipeReadStatus::Disconnected);
+    CHECK(res.status == op2wire::detail::PipeReadStatus::Disconnected);
     CHECK(res.bytes_read == 0U);
 }
 
@@ -1566,7 +1566,7 @@ void test_audit_05_write_all_stops_chunks_after_concurrent_close() {
         if (state.closer_thread.joinable()) {
             state.closer_thread.join();
         }
-        CHECK(st.err == openport2::Err::Disconnected);
+        CHECK(st.err == op2wire::Err::Disconnected);
         CHECK(state.total_writes == 1);
     }
     g_conc_winusb = nullptr;
@@ -1612,19 +1612,19 @@ void test_audit_06_wait_failure_preserves_get_last_error() {
 
     const auto payload = as_bytes("ati\r\n");
     const auto wr = pipe->write_all(payload);
-    CHECK(wr.err == openport2::Err::IoError);
+    CHECK(wr.err == op2wire::Err::IoError);
     CHECK(wr.detail.find("Win32 error 6") != std::string::npos);
 
     std::array<std::uint8_t, 16> buf{};
     const auto rd = pipe->read_some(buf, 100U);
-    CHECK(rd.status == openport2::detail::PipeReadStatus::IoError);
+    CHECK(rd.status == op2wire::detail::PipeReadStatus::IoError);
     CHECK(rd.detail.find("Win32 error 6") != std::string::npos);
 
     pipe->close();
 }
 
 void test_audit_07_scoped_handle_self_reset() {
-    openport2::detail::win32::ScopedHandle h(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    op2wire::detail::win32::ScopedHandle h(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     CHECK(h.valid());
     const HANDLE orig = h.handle;
     h.reset(orig);
@@ -1695,7 +1695,7 @@ void test_audit_09_read_some_clamps_buffer_size_above_maxdword() {
             const std::size_t huge_size =
                 static_cast<std::size_t>(std::numeric_limits<DWORD>::max()) + 1U;
             const auto res = pipe->read_some(std::span<std::uint8_t>(&dummy_byte, huge_size), 10U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Ok);
             CHECK(g_observed_read_len == std::numeric_limits<DWORD>::max());
             pipe->close();
         }
@@ -1717,7 +1717,7 @@ void test_audit_09_read_some_clamps_buffer_size_above_maxdword() {
             const std::size_t huge_size =
                 static_cast<std::size_t>(std::numeric_limits<DWORD>::max()) + 1U;
             const auto res = pipe->read_some(std::span<std::uint8_t>(&dummy_byte, huge_size), 10U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Ok);
             CHECK(g_observed_read_len == static_cast<DWORD>(w32::kDirectReadBufferBytes));
             pipe->close();
         }
@@ -1797,7 +1797,7 @@ void test_direct_read_keeps_irp_armed_across_timeouts_and_drains_on_close() {
         // Three consecutive idle timeouts must keep the same IRP armed with zero CancelIoEx calls.
         for (int i = 0; i < 3; ++i) {
             const auto res = pipe->read_some(small_buf, 10U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
         }
         CHECK(mock.read_submits == 1);
         CHECK(mock.cancel_calls == 0);
@@ -1810,7 +1810,7 @@ void test_direct_read_keeps_irp_armed_across_timeouts_and_drains_on_close() {
         std::string collected;
         while (collected.size() < mock.payload.size()) {
             const auto res = pipe->read_some(small_buf, 10U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Ok);
             for (std::size_t i = 0U; i < res.bytes_read; ++i) {
                 collected.push_back(static_cast<char>(small_buf[i]));
             }
@@ -1821,7 +1821,7 @@ void test_direct_read_keeps_irp_armed_across_timeouts_and_drains_on_close() {
 
         // Next idle poll arms a second ReadFile IRP; close() must cancel and drain it cleanly.
         mock.ready_to_deliver = false;
-        CHECK(pipe->read_some(small_buf, 10U).status == openport2::detail::PipeReadStatus::Timeout);
+        CHECK(pipe->read_some(small_buf, 10U).status == op2wire::detail::PipeReadStatus::Timeout);
         CHECK(mock.read_submits == 2);
         CHECK(mock.cancel_calls == 0);
 
@@ -1887,7 +1887,7 @@ void test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup() {
             MockReadAction{false, {}, true, ERROR_SUCCESS, ERROR_GEN_FAILURE};
         const ScopedMockWinUsb guard(state);
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st = w32::make_winusb_pipe_and_init_rtc(
             make_mock_winusb_api(),
             nullptr,
@@ -1897,7 +1897,7 @@ void test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup() {
             default_test_endpoints(),
             pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::Disconnected);
+        CHECK(st.err == op2wire::Err::Disconnected);
         CHECK(pipe == nullptr);
     }
 
@@ -1910,7 +1910,7 @@ void test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup() {
             MockReadAction{false, {}, true, ERROR_SUCCESS, ERROR_CRC};
         const ScopedMockWinUsb guard(state);
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st = w32::make_winusb_pipe_and_init_rtc(
             make_mock_winusb_api(),
             nullptr,
@@ -1920,7 +1920,7 @@ void test_audit_11_winusb_rtc_init_fails_when_pump_dies_on_startup() {
             default_test_endpoints(),
             pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
     }
 }
@@ -1977,7 +1977,7 @@ void test_direct_read_io_incomplete_resets_event_no_spin() {
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - t0)
                                         .count();
-            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
             CHECK(mock.ov_calls <= 4);
             CHECK(elapsed_ms >= 15);
             pipe->close();
@@ -2034,7 +2034,7 @@ void test_direct_read_io_incomplete_resets_event_no_spin() {
         if (pipe) {
             std::array<std::uint8_t, 16> buf{};
             const auto res = pipe->read_some(buf, 50U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Ok);
             CHECK(res.bytes_read == 2U);
             CHECK(buf[0] == 'O' && buf[1] == 'K');
             CHECK(mock.ov_calls == 2);
@@ -2070,7 +2070,7 @@ void test_direct_read_zero_byte_completion_respects_timeout() {
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - t0)
                                         .count();
-            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
             CHECK(elapsed_ms >= 20);
             pipe->close();
         }
@@ -2108,7 +2108,7 @@ void test_direct_read_zero_byte_completion_respects_timeout() {
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - t0)
                                         .count();
-            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
             CHECK(elapsed_ms >= 20);
             pipe->close();
         }
@@ -2117,10 +2117,10 @@ void test_direct_read_zero_byte_completion_respects_timeout() {
 
 void test_direct_read_recovers_after_issuing_thread_exit_995() {
     const std::wstring pipe_name =
-        L"\\\\.\\pipe\\openport2_thread_exit_995_" + std::to_wstring(GetCurrentProcessId()) +
+        L"\\\\.\\pipe\\op2wire_thread_exit_995_" + std::to_wstring(GetCurrentProcessId()) +
         L"_" + std::to_wstring(GetTickCount64());
 
-    openport2::detail::win32::ScopedHandle server(CreateNamedPipeW(
+    op2wire::detail::win32::ScopedHandle server(CreateNamedPipeW(
         pipe_name.c_str(),
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
@@ -2134,7 +2134,7 @@ void test_direct_read_recovers_after_issuing_thread_exit_995() {
         return;
     }
 
-    openport2::detail::win32::ScopedHandle connect_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    op2wire::detail::win32::ScopedHandle connect_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     CHECK(connect_ev.valid());
     OVERLAPPED connect_ov{};
     connect_ov.hEvent = connect_ev.handle;
@@ -2150,8 +2150,8 @@ void test_direct_read_recovers_after_issuing_thread_exit_995() {
         OPEN_EXISTING,
         FILE_FLAG_OVERLAPPED,
         nullptr);
-    CHECK(openport2::detail::win32::is_valid_handle(client));
-    if (!openport2::detail::win32::is_valid_handle(client)) {
+    CHECK(op2wire::detail::win32::is_valid_handle(client));
+    if (!op2wire::detail::win32::is_valid_handle(client)) {
         return;
     }
 
@@ -2175,13 +2175,13 @@ void test_direct_read_recovers_after_issuing_thread_exit_995() {
     std::thread thread_a([&] {
         std::array<std::uint8_t, 32> buf{};
         const auto res = pipe->read_some(buf, 20U);
-        CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+        CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
     });
     thread_a.join();
 
     // Server sends peer data over the still-healthy named pipe.
     constexpr std::string_view kPayload = "HELLO_AFTER_995";
-    openport2::detail::win32::ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    op2wire::detail::win32::ScopedHandle write_ev(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     OVERLAPPED write_ov{};
     write_ov.hEvent = write_ev.handle;
     DWORD written = 0U;
@@ -2219,13 +2219,13 @@ void test_winusb_initialize_busy_and_access_denied_map_to_busy() {
     // 1. ERROR_BUSY (170, STATUS_DEVICE_BUSY from winusb.sys) -> Err::Busy
     {
         g_init_err = ERROR_BUSY;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st = w32::open_winusb_pipe_with_api(
             make_failing_init_api(),
             nullptr,
             "OpenPort 2.0 (WinUSB)",
             pipe);
-        CHECK(st.err == openport2::Err::Busy);
+        CHECK(st.err == op2wire::Err::Busy);
         CHECK(pipe == nullptr);
         CHECK(st.detail.find("170") != std::string::npos);
         CHECK(st.detail.find("OpenPort 2.0 (WinUSB)") != std::string::npos);
@@ -2235,13 +2235,13 @@ void test_winusb_initialize_busy_and_access_denied_map_to_busy() {
     // 2. ERROR_ACCESS_DENIED (5) -> Err::Busy
     {
         g_init_err = ERROR_ACCESS_DENIED;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st = w32::open_winusb_pipe_with_api(
             make_failing_init_api(),
             nullptr,
             "OpenPort 2.0 (WinUSB)",
             pipe);
-        CHECK(st.err == openport2::Err::Busy);
+        CHECK(st.err == op2wire::Err::Busy);
         CHECK(pipe == nullptr);
         CHECK(st.detail.find("5") != std::string::npos);
         CHECK(!st.guidance.empty());
@@ -2250,39 +2250,39 @@ void test_winusb_initialize_busy_and_access_denied_map_to_busy() {
     // 3. ERROR_SHARING_VIOLATION (32) -> Err::Busy
     {
         g_init_err = ERROR_SHARING_VIOLATION;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st = w32::open_winusb_pipe_with_api(
             make_failing_init_api(),
             nullptr,
             "OpenPort 2.0 (WinUSB)",
             pipe);
-        CHECK(st.err == openport2::Err::Busy);
+        CHECK(st.err == op2wire::Err::Busy);
         CHECK(pipe == nullptr);
     }
 
     // 4. ERROR_DEVICE_NOT_CONNECTED (1167) -> Err::NotFound
     {
         g_init_err = ERROR_DEVICE_NOT_CONNECTED;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st = w32::open_winusb_pipe_with_api(
             make_failing_init_api(),
             nullptr,
             "OpenPort 2.0 (WinUSB)",
             pipe);
-        CHECK(st.err == openport2::Err::NotFound);
+        CHECK(st.err == op2wire::Err::NotFound);
         CHECK(pipe == nullptr);
     }
 
     // 5. Other Win32 errors preserve "WinUsb_Initialize failed" detail as Err::IoError.
     {
         g_init_err = ERROR_GEN_FAILURE;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st = w32::open_winusb_pipe_with_api(
             make_failing_init_api(),
             nullptr,
             "OpenPort 2.0 (WinUSB)",
             pipe);
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(st.detail.find("WinUsb_Initialize failed") != std::string::npos);
         CHECK(st.detail.find("31") != std::string::npos);
         CHECK(pipe == nullptr);
@@ -2343,13 +2343,13 @@ void test_remediation_01_winusb_ring_overflow_errors_without_splicing() {
 
     std::array<std::uint8_t, 64> buf{};
     const auto res = pipe->read_some(buf, 1000U);
-    CHECK(res.status == openport2::detail::PipeReadStatus::IoError);
+    CHECK(res.status == op2wire::detail::PipeReadStatus::IoError);
     CHECK(res.bytes_read == 0U);
     CHECK(res.detail.find("overflowed") != std::string::npos);
 
     // Subsequent immediate poll also returns IoError with zero spliced bytes.
     const auto res2 = pipe->read_some(buf, 0U);
-    CHECK(res2.status == openport2::detail::PipeReadStatus::IoError);
+    CHECK(res2.status == op2wire::detail::PipeReadStatus::IoError);
     CHECK(res2.bytes_read == 0U);
 
     pipe->close();
@@ -2468,26 +2468,26 @@ void test_remediation_11_timeout_drain_propagates_disconnect_and_completion() {
             mock.ov_ret = FALSE;
             mock.ov_err = ERROR_DEVICE_NOT_CONNECTED;
             CHECK(serial_pipe->read_some(rbuf, 20U).status ==
-                  openport2::detail::PipeReadStatus::Disconnected);
+                  op2wire::detail::PipeReadStatus::Disconnected);
 
             mock.ov_err = ERROR_CRC;
             CHECK(serial_pipe->read_some(rbuf, 20U).status ==
-                  openport2::detail::PipeReadStatus::IoError);
+                  op2wire::detail::PipeReadStatus::IoError);
 
             mock.ov_err = ERROR_OPERATION_ABORTED;
             CHECK(serial_pipe->read_some(rbuf, 20U).status ==
-                  openport2::detail::PipeReadStatus::Timeout);
+                  op2wire::detail::PipeReadStatus::Timeout);
 
             // Serial write: 1167 -> Disconnected, 23 -> IoError, 995 -> Timeout
             mock.ov_ret = FALSE;
             mock.ov_err = ERROR_DEVICE_NOT_CONNECTED;
-            CHECK(serial_pipe->write_all(payload).err == openport2::Err::Disconnected);
+            CHECK(serial_pipe->write_all(payload).err == op2wire::Err::Disconnected);
 
             mock.ov_err = ERROR_CRC;
-            CHECK(serial_pipe->write_all(payload).err == openport2::Err::IoError);
+            CHECK(serial_pipe->write_all(payload).err == op2wire::Err::IoError);
 
             mock.ov_err = ERROR_OPERATION_ABORTED;
-            CHECK(serial_pipe->write_all(payload).err == openport2::Err::Timeout);
+            CHECK(serial_pipe->write_all(payload).err == op2wire::Err::Timeout);
 
             // Serial write completed on drain (partial 2 bytes, then remaining 3 bytes)
             mock.write_calls = 0;
@@ -2519,7 +2519,7 @@ void test_remediation_11_timeout_drain_propagates_disconnect_and_completion() {
         if (direct_pipe) {
             mock.ov_ret = FALSE;
             mock.ov_err = ERROR_DEVICE_NOT_CONNECTED;
-            CHECK(direct_pipe->write_all(payload).err == openport2::Err::Disconnected);
+            CHECK(direct_pipe->write_all(payload).err == op2wire::Err::Disconnected);
 
             mock.ov_ret = TRUE;
             mock.ov_bytes = static_cast<DWORD>(payload.size());
@@ -2551,15 +2551,15 @@ void test_remediation_11_timeout_drain_propagates_disconnect_and_completion() {
         if (winusb_pipe) {
             // 1167 on drain -> Disconnected
             state.next_write_action.ov_error = ERROR_DEVICE_NOT_CONNECTED;
-            CHECK(winusb_pipe->write_all(payload).err == openport2::Err::Disconnected);
+            CHECK(winusb_pipe->write_all(payload).err == op2wire::Err::Disconnected);
 
             // 23 on drain -> IoError
             state.next_write_action.ov_error = ERROR_CRC;
-            CHECK(winusb_pipe->write_all(payload).err == openport2::Err::IoError);
+            CHECK(winusb_pipe->write_all(payload).err == op2wire::Err::IoError);
 
             // 995 on drain -> Timeout
             state.next_write_action.ov_error = ERROR_OPERATION_ABORTED;
-            CHECK(winusb_pipe->write_all(payload).err == openport2::Err::Timeout);
+            CHECK(winusb_pipe->write_all(payload).err == op2wire::Err::Timeout);
 
             // Completed on drain (TRUE && drained == payload.size()) -> success
             state.next_write_action.ov_error = ERROR_SUCCESS;
@@ -2611,7 +2611,7 @@ void test_remediation_12_purge_comm_and_escape_comm_error_mapping() {
         mock.purge_err = ERROR_DEVICE_NOT_CONNECTED;
         g_sc = &mock;
         const auto st = w32::finalize_serial_port_setup(nullptr, "OpenPort 2.0 (COM3)", ops);
-        CHECK(st.err == openport2::Err::NotFound);
+        CHECK(st.err == op2wire::Err::NotFound);
         CHECK(mock.purge_calls == 1);
     }
 
@@ -2622,7 +2622,7 @@ void test_remediation_12_purge_comm_and_escape_comm_error_mapping() {
         mock.purge_err = ERROR_NO_SUCH_DEVICE;
         g_sc = &mock;
         const auto st = w32::finalize_serial_port_setup(nullptr, "OpenPort 2.0 (COM3)", ops);
-        CHECK(st.err == openport2::Err::NotFound);
+        CHECK(st.err == op2wire::Err::NotFound);
     }
 
     // 3. PurgeComm other error (ERROR_GEN_FAILURE = 31) -> IoError
@@ -2632,7 +2632,7 @@ void test_remediation_12_purge_comm_and_escape_comm_error_mapping() {
         mock.purge_err = ERROR_GEN_FAILURE;
         g_sc = &mock;
         const auto st = w32::finalize_serial_port_setup(nullptr, "OpenPort 2.0 (COM3)", ops);
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(st.detail.find("PurgeComm") != std::string::npos);
         CHECK(st.detail.find("31") != std::string::npos);
     }
@@ -2644,7 +2644,7 @@ void test_remediation_12_purge_comm_and_escape_comm_error_mapping() {
         mock.dtr_err = ERROR_DEVICE_NOT_CONNECTED;
         g_sc = &mock;
         const auto st = w32::finalize_serial_port_setup(nullptr, "OpenPort 2.0 (COM3)", ops);
-        CHECK(st.err == openport2::Err::NotFound);
+        CHECK(st.err == op2wire::Err::NotFound);
         CHECK(mock.purge_calls == 0);
     }
 
@@ -2676,7 +2676,7 @@ void test_remediation_13_winusb_slot9_fail_with_slow_drain_fails_init() {
     state.drain_sleep_ms = 45U;
     const ScopedMockWinUsb guard(state);
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
     const auto st = w32::make_winusb_pipe_and_init_rtc(
         make_mock_winusb_api(),
         nullptr,
@@ -2686,7 +2686,7 @@ void test_remediation_13_winusb_slot9_fail_with_slow_drain_fails_init() {
         default_test_endpoints(),
         pipe);
     CHECK(!st.ok());
-    CHECK(st.err == openport2::Err::IoError);
+    CHECK(st.err == op2wire::Err::IoError);
     CHECK(st.detail.find("23") != std::string::npos);
     CHECK(pipe == nullptr);
 }
@@ -2822,7 +2822,7 @@ void test_remediation_14_winusb_get_overlapped_result_uses_primary_iface() {
         return mock_winusb_get_overlapped_result(iface, ov, transferred, wait);
     };
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
     const auto st = w32::open_winusb_pipe_with_api(
         std::move(api),
         nullptr,
@@ -2845,8 +2845,8 @@ void test_remediation_14_winusb_get_overlapped_result_uses_primary_iface() {
 
 void test_remediation_22_error_no_such_device_maps_to_not_found() {
     const auto mapped =
-        openport2::detail::win32::map_open_error(ERROR_NO_SUCH_DEVICE, "OpenPort 2.0 (COM3)");
-    CHECK(mapped.err == openport2::Err::NotFound);
+        op2wire::detail::win32::map_open_error(ERROR_NO_SUCH_DEVICE, "OpenPort 2.0 (COM3)");
+    CHECK(mapped.err == op2wire::Err::NotFound);
     CHECK(mapped.detail.find("433") != std::string::npos);
 
     w32::WinUsbApi api = make_mock_winusb_api();
@@ -2854,13 +2854,13 @@ void test_remediation_22_error_no_such_device_maps_to_not_found() {
         SetLastError(ERROR_NO_SUCH_DEVICE);
         return FALSE;
     };
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
     const auto st = w32::open_winusb_pipe_with_api(
         std::move(api),
         nullptr,
         "OpenPort 2.0 (WinUSB)",
         pipe);
-    CHECK(st.err == openport2::Err::NotFound);
+    CHECK(st.err == op2wire::Err::NotFound);
     CHECK(st.detail.find("433") != std::string::npos);
     CHECK(pipe == nullptr);
 }
@@ -2908,7 +2908,7 @@ void test_remediation_23_read_recomputes_wait_budget_after_slow_submit() {
         if (pipe) {
             std::array<std::uint8_t, 16> buf{};
             const auto res = pipe->read_some(buf, 15U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
             CHECK(waits.size() == 1U && waits[0] == 0U);
             pipe->close();
         }
@@ -2931,7 +2931,7 @@ void test_remediation_23_read_recomputes_wait_budget_after_slow_submit() {
         if (pipe) {
             std::array<std::uint8_t, 16> buf{};
             const auto res = pipe->read_some(buf, 15U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
             CHECK(waits.size() == 1U && waits[0] == 0U);
             pipe->close();
         }
@@ -2964,7 +2964,7 @@ void test_remediation_24_create_overlapped_events_preserves_first_error() {
         g_ev_mock = &mock;
         w32::OverlappedEvents events;
         const auto st = w32::create_overlapped_events(events, mock_create_event);
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(st.detail.find("Win32 error 8") != std::string::npos);
         CHECK(mock.calls == 1);
         CHECK(!events.cancel_ev.valid() && !events.read_ev.valid() && !events.write_ev.valid());
@@ -2976,7 +2976,7 @@ void test_remediation_24_create_overlapped_events_preserves_first_error() {
         g_ev_mock = &mock;
         w32::OverlappedEvents events;
         const auto st = w32::create_overlapped_events(events, mock_create_event);
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(st.detail.find("Win32 error 1450") != std::string::npos);
         CHECK(mock.calls == 2);
         CHECK(!events.cancel_ev.valid() && !events.read_ev.valid() && !events.write_ev.valid());
@@ -2988,7 +2988,7 @@ void test_remediation_24_create_overlapped_events_preserves_first_error() {
         g_ev_mock = &mock;
         w32::OverlappedEvents events;
         const auto st = w32::create_overlapped_events(events, mock_create_event);
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(st.detail.find("Win32 error 14") != std::string::npos);
         CHECK(mock.calls == 3);
         CHECK(!events.cancel_ev.valid() && !events.read_ev.valid() && !events.write_ev.valid());

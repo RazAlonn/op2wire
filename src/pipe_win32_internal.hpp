@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace openport2::detail::win32_test {
+namespace op2wire::detail::win32_test {
 
 inline constexpr std::size_t kDirectMaxWriteChunk = 256U;
 inline constexpr std::size_t kDirectReadBufferBytes = 8192U;
@@ -211,4 +211,4 @@ enum class OpenPortInterfaceRoute : std::uint8_t {
 [[nodiscard]] std::optional<std::wstring> extract_interface_detail_path(
     std::span<const std::uint8_t> detail_buf);
 
-} // namespace openport2::detail::win32_test
+} // namespace op2wire::detail::win32_test

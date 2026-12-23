@@ -1,4 +1,4 @@
-#include "openport2/device.hpp"
+#include "op2wire/device.hpp"
 #include "posix_serial.hpp"
 #include "posix_serial_internal.hpp"
 
@@ -38,7 +38,7 @@
 
 namespace {
 
-namespace ptest = openport2::detail::posix_test;
+namespace ptest = op2wire::detail::posix_test;
 
 int g_failures = 0;
 
@@ -127,8 +127,8 @@ void test_b01_idle_tty_read_times_out_not_eof() {
     }
     pty.slave.reset();
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
-    const auto open_st = openport2::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe);
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
+    const auto open_st = op2wire::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe);
     CHECK(open_st.ok());
     CHECK(pipe != nullptr);
     if (!open_st.ok() || pipe == nullptr) {
@@ -138,7 +138,7 @@ void test_b01_idle_tty_read_times_out_not_eof() {
     // Idle read with 0ms timeout must return Timeout, not Disconnected/EOF.
     std::array<std::uint8_t, 64> buf{};
     const auto zero_res = pipe->read_some(buf, 0U);
-    CHECK(zero_res.status == openport2::detail::PipeReadStatus::Timeout);
+    CHECK(zero_res.status == op2wire::detail::PipeReadStatus::Timeout);
     CHECK(zero_res.bytes_read == 0U);
 
     // Idle read with 60ms timeout must poll and return Timeout (not 0ms EOF).
@@ -148,7 +148,7 @@ void test_b01_idle_tty_read_times_out_not_eof() {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0)
             .count();
-    CHECK(timed_res.status == openport2::detail::PipeReadStatus::Timeout);
+    CHECK(timed_res.status == op2wire::detail::PipeReadStatus::Timeout);
     CHECK(timed_res.bytes_read == 0U);
     CHECK(elapsed_ms >= 30);
 
@@ -158,11 +158,11 @@ void test_b01_idle_tty_read_times_out_not_eof() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     while (received.size() < 11U && std::chrono::steady_clock::now() < deadline) {
         const auto res = pipe->read_some(buf, 100U);
-        if (res.status == openport2::detail::PipeReadStatus::Ok) {
+        if (res.status == op2wire::detail::PipeReadStatus::Ok) {
             for (std::size_t i = 0U; i < res.bytes_read; ++i) {
                 received.push_back(static_cast<char>(buf[i]));
             }
-        } else if (res.status != openport2::detail::PipeReadStatus::Timeout) {
+        } else if (res.status != op2wire::detail::PipeReadStatus::Timeout) {
             break;
         }
     }
@@ -171,7 +171,7 @@ void test_b01_idle_tty_read_times_out_not_eof() {
     // Closing master must still report real hangup/EOF as Disconnected.
     pty.master.reset();
     const auto eof_res = pipe->read_some(buf, 200U);
-    CHECK(eof_res.status == openport2::detail::PipeReadStatus::Disconnected);
+    CHECK(eof_res.status == op2wire::detail::PipeReadStatus::Disconnected);
 
     pipe->close();
 }
@@ -184,8 +184,8 @@ void test_b01_device_open_over_real_pty() {
     }
     pty.slave.reset();
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
-    const auto open_st = openport2::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe);
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
+    const auto open_st = op2wire::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe);
     CHECK(open_st.ok());
     if (!open_st.ok()) {
         return;
@@ -237,8 +237,8 @@ void test_b01_device_open_over_real_pty() {
         }
     });
 
-    std::unique_ptr<openport2::Device> dev;
-    const auto dev_st = openport2::detail::open_with_pipe(
+    std::unique_ptr<op2wire::Device> dev;
+    const auto dev_st = op2wire::detail::open_with_pipe(
         std::move(pipe), "RealPTY", 500'000U, dev);
     CHECK(dev_st.ok());
     CHECK(dev != nullptr);
@@ -283,11 +283,11 @@ void test_b03_flock_mutual_exclusion() {
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
     // open_posix_serial_pipe() must fail with Err::Busy without touching termios or flushing RX.
-    std::unique_ptr<openport2::detail::BytePipe> busy_pipe;
+    std::unique_ptr<op2wire::detail::BytePipe> busy_pipe;
     const auto busy_st =
-        openport2::detail::open_posix_serial_pipe(pty.slave_path, "perm", busy_pipe);
+        op2wire::detail::open_posix_serial_pipe(pty.slave_path, "perm", busy_pipe);
     CHECK(!busy_st.ok());
-    CHECK(busy_st.err == openport2::Err::Busy);
+    CHECK(busy_st.err == op2wire::Err::Busy);
     CHECK(busy_pipe == nullptr);
 
     struct termios after_tio{};
@@ -307,23 +307,23 @@ void test_b03_flock_mutual_exclusion() {
     CHECK(::flock(holder.fd, LOCK_UN) == 0);
     holder.reset();
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe1;
-    const auto st1 = openport2::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe1);
+    std::unique_ptr<op2wire::detail::BytePipe> pipe1;
+    const auto st1 = op2wire::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe1);
     CHECK(st1.ok());
     CHECK(pipe1 != nullptr);
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe2;
-    const auto st2 = openport2::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe2);
+    std::unique_ptr<op2wire::detail::BytePipe> pipe2;
+    const auto st2 = op2wire::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe2);
     CHECK(!st2.ok());
-    CHECK(st2.err == openport2::Err::Busy);
+    CHECK(st2.err == op2wire::Err::Busy);
     CHECK(pipe2 == nullptr);
 
     // Closing pipe1 must release both TIOCEXCL and flock so pipe3 succeeds.
     if (pipe1 != nullptr) {
         pipe1->close();
     }
-    std::unique_ptr<openport2::detail::BytePipe> pipe3;
-    const auto st3 = openport2::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe3);
+    std::unique_ptr<op2wire::detail::BytePipe> pipe3;
+    const auto st3 = op2wire::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe3);
     CHECK(st3.ok());
     CHECK(pipe3 != nullptr);
     if (pipe3 != nullptr) {
@@ -362,11 +362,11 @@ void test_b11_setup_failure_clears_tiocexcl_and_flock() {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.pipe_fn = &fail_pipe_emfile;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         verify_not_locked(pty.slave_path);
     }
@@ -376,11 +376,11 @@ void test_b11_setup_failure_clears_tiocexcl_and_flock() {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.tcsetattr_fn = &fail_tcsetattr_eio;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         verify_not_locked(pty.slave_path);
     }
@@ -402,8 +402,8 @@ void test_b12_clears_software_flow_control() {
     before.c_iflag |= static_cast<tcflag_t>(IXON | IXOFF | IXANY);
     CHECK(::tcsetattr(pty.slave.fd, TCSANOW, &before) == 0);
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
-    const auto st = openport2::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe);
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
+    const auto st = op2wire::detail::open_posix_serial_pipe(pty.slave_path, "perm", pipe);
     CHECK(st.ok());
     CHECK(pipe != nullptr);
 
@@ -468,7 +468,7 @@ void test_u05_poll_timeout_clamped_to_int_max() {
     ptest::PosixOps ops = ptest::default_posix_ops();
     ops.poll_fn = &u05_mock_poll;
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
     const auto st = ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
     CHECK(st.ok());
     CHECK(pipe != nullptr);
@@ -482,7 +482,7 @@ void test_u05_poll_timeout_clamped_to_int_max() {
     CHECK(g_u05.poll_calls >= 2);
     CHECK(g_u05.first_poll_timeout == std::numeric_limits<int>::max());
     CHECK(g_u05.second_poll_timeout == std::numeric_limits<int>::max());
-    CHECK(res.status == openport2::detail::PipeReadStatus::Ok);
+    CHECK(res.status == op2wire::detail::PipeReadStatus::Ok);
     CHECK(res.bytes_read >= 1U);
 
     pipe->close();
@@ -543,7 +543,7 @@ void run_u06_case(short revents) {
     ops.read_fn = &u06_mock_read;
     ops.poll_fn = &u06_mock_poll;
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
     const auto st = ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
     CHECK(st.ok());
     CHECK(pipe != nullptr);
@@ -554,7 +554,7 @@ void run_u06_case(short revents) {
     std::array<std::uint8_t, 32> buf{};
     const auto first = pipe->read_some(buf, 500U);
     CHECK(g_u06.poll_calls == 1);
-    CHECK(first.status == openport2::detail::PipeReadStatus::Ok);
+    CHECK(first.status == op2wire::detail::PipeReadStatus::Ok);
     CHECK(first.bytes_read == 11U);
     if (first.bytes_read == 11U) {
         const std::string got(
@@ -564,7 +564,7 @@ void run_u06_case(short revents) {
 
     // Subsequent read hits EOF -> Disconnected.
     const auto second = pipe->read_some(buf, 500U);
-    CHECK(second.status == openport2::detail::PipeReadStatus::Disconnected);
+    CHECK(second.status == op2wire::detail::PipeReadStatus::Disconnected);
 
     pipe->close();
 }
@@ -624,11 +624,11 @@ void test_u07_cfsetspeed_and_tcsetattr_verification() {
     {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.cfsetispeed_fn = &u07_fail_cfsetspeed;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         verify_not_locked(pty.slave_path);
     }
@@ -637,11 +637,11 @@ void test_u07_cfsetspeed_and_tcsetattr_verification() {
     {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.cfsetospeed_fn = &u07_fail_cfsetspeed;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         verify_not_locked(pty.slave_path);
     }
@@ -650,11 +650,11 @@ void test_u07_cfsetspeed_and_tcsetattr_verification() {
     {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.tcsetattr_fn = &u07_partial_tcsetattr_wrong_baud;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         verify_not_locked(pty.slave_path);
     }
@@ -663,11 +663,11 @@ void test_u07_cfsetspeed_and_tcsetattr_verification() {
     {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.tcsetattr_fn = &u07_partial_tcsetattr_ixoff_stuck;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         verify_not_locked(pty.slave_path);
     }
@@ -676,11 +676,11 @@ void test_u07_cfsetspeed_and_tcsetattr_verification() {
     {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.tcsetattr_fn = &u07_partial_tcsetattr_vmin_zero;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         verify_not_locked(pty.slave_path);
     }
@@ -689,11 +689,11 @@ void test_u07_cfsetspeed_and_tcsetattr_verification() {
     {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.tcsetattr_fn = &u07_partial_tcsetattr_canonical_stuck;
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         verify_not_locked(pty.slave_path);
     }
@@ -747,10 +747,10 @@ void run_i15_stuck_flag_case(
     ptest::PosixOps ops = ptest::default_posix_ops();
     ops.tcgetattr_fn = &i15_mock_tcgetattr;
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
     const auto st = ptest::open_posix_serial_pipe_with_ops(slave_path, "perm", ops, pipe);
     CHECK(!st.ok());
-    CHECK(st.err == openport2::Err::IoError);
+    CHECK(st.err == op2wire::Err::IoError);
     CHECK(pipe == nullptr);
     verify_not_locked(slave_path);
 }
@@ -835,7 +835,7 @@ void test_issue16_tcflush_eintr_retry_and_error_mapping() {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.tcflush_fn = &i16_mock_tcflush;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(st.ok());
@@ -854,11 +854,11 @@ void test_issue16_tcflush_eintr_retry_and_error_mapping() {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.tcflush_fn = &i16_mock_tcflush;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::IoError);
+        CHECK(st.err == op2wire::Err::IoError);
         CHECK(pipe == nullptr);
         CHECK(g_i16.flush_calls == 1);
         verify_not_locked(pty.slave_path);
@@ -871,11 +871,11 @@ void test_issue16_tcflush_eintr_retry_and_error_mapping() {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.tcflush_fn = &i16_mock_tcflush;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(!st.ok());
-        CHECK(st.err == openport2::Err::NotFound);
+        CHECK(st.err == op2wire::Err::NotFound);
         CHECK(pipe == nullptr);
         CHECK(g_i16.flush_calls == 1);
         verify_not_locked(pty.slave_path);
@@ -936,7 +936,7 @@ int i17_track_close(int fd) noexcept {
     return ::close(fd);
 }
 
-std::unique_ptr<openport2::detail::BytePipe> i17_throw_bad_alloc(
+std::unique_ptr<op2wire::detail::BytePipe> i17_throw_bad_alloc(
     int fd,
     int wake_read_fd,
     int wake_write_fd,
@@ -964,7 +964,7 @@ void test_issue17_bad_alloc_releases_all_fds_and_locks() {
     ops.close_fn = &i17_track_close;
     ops.make_pipe_fn = &i17_throw_bad_alloc;
 
-    std::unique_ptr<openport2::detail::BytePipe> pipe;
+    std::unique_ptr<op2wire::detail::BytePipe> pipe;
     bool caught_bad_alloc = false;
     try {
         const auto ignored =
@@ -1083,7 +1083,7 @@ void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
         ops.read_fn = &i25_mock_read;
         ops.poll_fn = &i25_mock_poll;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(st.ok());
@@ -1091,7 +1091,7 @@ void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
         if (st.ok() && pipe != nullptr) {
             std::array<std::uint8_t, 16> buf{};
             const auto res = pipe->read_some(buf, 15U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
             CHECK(res.bytes_read == 0U);
             CHECK(g_i25.read_calls == 1);
             CHECK(g_i25.poll_calls == 1);
@@ -1108,7 +1108,7 @@ void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
         ptest::PosixOps ops = ptest::default_posix_ops();
         ops.read_fn = &i25_mock_read;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(st.ok());
@@ -1116,7 +1116,7 @@ void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
         if (st.ok() && pipe != nullptr) {
             std::array<std::uint8_t, 16> buf{};
             const auto res = pipe->read_some(buf, 15U);
-            CHECK(res.status == openport2::detail::PipeReadStatus::Timeout);
+            CHECK(res.status == op2wire::detail::PipeReadStatus::Timeout);
             CHECK(res.bytes_read == 0U);
             CHECK(g_i25.read_calls == 1);
             pipe->close();
@@ -1133,7 +1133,7 @@ void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
         ops.poll_fn = &i25_mock_poll;
         ops.write_timeout_ms = 15;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(st.ok());
@@ -1146,7 +1146,7 @@ void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
                 static_cast<std::uint8_t>('\n')};
             const auto wr = pipe->write_all(payload);
             CHECK(!wr.ok());
-            CHECK(wr.err == openport2::Err::Timeout);
+            CHECK(wr.err == op2wire::Err::Timeout);
             CHECK(g_i25.write_calls == 1);
             CHECK(g_i25.poll_calls == 1);
             pipe->close();
@@ -1163,7 +1163,7 @@ void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
         ops.write_fn = &i25_mock_write;
         ops.write_timeout_ms = 15;
 
-        std::unique_ptr<openport2::detail::BytePipe> pipe;
+        std::unique_ptr<op2wire::detail::BytePipe> pipe;
         const auto st =
             ptest::open_posix_serial_pipe_with_ops(pty.slave_path, "perm", ops, pipe);
         CHECK(st.ok());
@@ -1176,7 +1176,7 @@ void test_issue25_eintr_after_deadline_returns_timeout_without_retry() {
                 static_cast<std::uint8_t>('\n')};
             const auto wr = pipe->write_all(payload);
             CHECK(!wr.ok());
-            CHECK(wr.err == openport2::Err::Timeout);
+            CHECK(wr.err == op2wire::Err::Timeout);
             CHECK(g_i25.write_calls == 1);
             pipe->close();
         }
@@ -1250,7 +1250,7 @@ void test_linux_discovery_pid_guidance_and_access_errors() {
     const int seq = dir_seq.fetch_add(1, std::memory_order_relaxed);
     const std::filesystem::path root =
         std::filesystem::path("/tmp") /
-        ("openport2_linux_disc_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+        ("op2wire_linux_disc_" + std::to_string(static_cast<long>(::getpid())) + "_" +
          std::to_string(seq));
     ScopedTempDir guard(root);
 
@@ -1270,7 +1270,7 @@ void test_linux_discovery_pid_guidance_and_access_errors() {
     add_fake_node("ttyACM3", "0403", "cc4d");
     add_fake_node("ttyACM4", "1234", "5678");
 
-    openport2::detail::linux_test::DiscoveryOps ops;
+    op2wire::detail::linux_test::DiscoveryOps ops;
     ops.sys_tty_dir = sys_tty.string();
     ops.dev_dir = dev_dir.string();
     ops.access_fn = &linux_disc_mock_access;
@@ -1283,14 +1283,14 @@ void test_linux_discovery_pid_guidance_and_access_errors() {
             {"/ttyACM2", ENOENT},
             {"/ttyACM3", EIO},
         };
-        const auto res = openport2::detail::linux_test::probe_with_ops(ops);
-        CHECK(res.summary == openport2::ProbeSummary::PermissionDenied);
+        const auto res = op2wire::detail::linux_test::probe_with_ops(ops);
+        CHECK(res.summary == op2wire::ProbeSummary::PermissionDenied);
         CHECK(res.endpoints.size() == 2U);
         if (res.endpoints.size() == 2U) {
-            CHECK(res.endpoints[0].health == openport2::EndpointHealth::PermissionDenied);
+            CHECK(res.endpoints[0].health == op2wire::EndpointHealth::PermissionDenied);
             CHECK(res.endpoints[0].guidance.find("0403:cc4c") != std::string::npos);
             CHECK(res.endpoints[0].guidance.find("0403:cc4d") == std::string::npos);
-            CHECK(res.endpoints[1].health == openport2::EndpointHealth::PermissionDenied);
+            CHECK(res.endpoints[1].health == op2wire::EndpointHealth::PermissionDenied);
             CHECK(res.endpoints[1].guidance.find("0403:cc4d") != std::string::npos);
             CHECK(res.endpoints[1].guidance.find("0403:cc4c") == std::string::npos);
         }
@@ -1305,8 +1305,8 @@ void test_linux_discovery_pid_guidance_and_access_errors() {
             {"/ttyACM2", ENXIO},
             {"/ttyACM3", EIO},
         };
-        const auto res = openport2::detail::linux_test::probe_with_ops(ops);
-        CHECK(res.summary == openport2::ProbeSummary::NotFound);
+        const auto res = op2wire::detail::linux_test::probe_with_ops(ops);
+        CHECK(res.summary == op2wire::ProbeSummary::NotFound);
         CHECK(res.endpoints.empty());
     }
 
@@ -1318,12 +1318,12 @@ void test_linux_discovery_pid_guidance_and_access_errors() {
             {"/ttyACM2", EIO},
             {"/ttyACM3", EACCES},
         };
-        const auto res = openport2::detail::linux_test::probe_with_ops(ops);
-        CHECK(res.summary == openport2::ProbeSummary::Ready);
+        const auto res = op2wire::detail::linux_test::probe_with_ops(ops);
+        CHECK(res.summary == op2wire::ProbeSummary::Ready);
         CHECK(res.endpoints.size() == 2U);
         if (res.endpoints.size() == 2U) {
-            CHECK(res.endpoints[0].health == openport2::EndpointHealth::Ready);
-            CHECK(res.endpoints[1].health == openport2::EndpointHealth::PermissionDenied);
+            CHECK(res.endpoints[0].health == op2wire::EndpointHealth::Ready);
+            CHECK(res.endpoints[1].health == op2wire::EndpointHealth::PermissionDenied);
             CHECK(res.endpoints[1].guidance.find("0403:cc4d") != std::string::npos);
         }
     }

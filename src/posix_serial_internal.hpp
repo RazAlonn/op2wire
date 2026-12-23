@@ -10,7 +10,7 @@
 #include <sys/types.h>
 #include <termios.h>
 
-namespace openport2::detail::posix_test {
+namespace op2wire::detail::posix_test {
 
 struct PosixOps {
     int (*open_fn)(const char* path, int flags) noexcept = nullptr;
@@ -43,10 +43,10 @@ struct PosixOps {
     const PosixOps& ops,
     std::unique_ptr<BytePipe>& out_pipe);
 
-} // namespace openport2::detail::posix_test
+} // namespace op2wire::detail::posix_test
 
 #if defined(__linux__)
-namespace openport2::detail::linux_test {
+namespace op2wire::detail::linux_test {
 
 struct DiscoveryOps {
     std::string sys_tty_dir = "/sys/class/tty";
@@ -56,12 +56,12 @@ struct DiscoveryOps {
 
 [[nodiscard]] ProbeResult probe_with_ops(const DiscoveryOps& ops);
 
-} // namespace openport2::detail::linux_test
+} // namespace op2wire::detail::linux_test
 #endif
 
-namespace openport2::detail::macos_test {
+namespace op2wire::detail::macos_test {
 
 using AccessFn = int (*)(const char* path, int mode) noexcept;
 void set_access_fn(AccessFn fn) noexcept;
 
-} // namespace openport2::detail::macos_test
+} // namespace op2wire::detail::macos_test

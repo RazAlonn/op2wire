@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace openport2 {
+namespace op2wire {
 
 enum class Err {
     Ok = 0,
@@ -197,4 +197,4 @@ private:
         const std::atomic<bool>* cancel);
 };
 
-} // namespace openport2
+} // namespace op2wire

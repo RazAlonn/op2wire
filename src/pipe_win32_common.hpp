@@ -17,7 +17,7 @@
 #include <string_view>
 #include <utility>
 
-namespace openport2::detail::win32 {
+namespace op2wire::detail::win32 {
 
 [[nodiscard]] inline HANDLE invalid_handle() noexcept {
     return reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(-1));
@@ -117,4 +117,4 @@ struct ScopedHandle {
     std::string_view label,
     std::unique_ptr<BytePipe>& out_pipe);
 
-} // namespace openport2::detail::win32
+} // namespace op2wire::detail::win32

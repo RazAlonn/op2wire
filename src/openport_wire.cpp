@@ -6,7 +6,7 @@
 #include <optional>
 #include <string_view>
 
-namespace openport2::wire {
+namespace op2wire::wire {
 
 namespace {
 
@@ -651,4 +651,4 @@ void StreamDemuxer::compact_if_needed() {
     }
 }
 
-} // namespace openport2::wire
+} // namespace op2wire::wire
